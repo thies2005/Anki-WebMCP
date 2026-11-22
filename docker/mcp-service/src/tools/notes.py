@@ -16,6 +16,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+import regex as regex_mod
+
 import anki.lang
 from anki.consts import MODEL_CLOZE
 from anki.errors import InvalidInput, NotFoundError, SearchError
@@ -327,6 +329,10 @@ async def add_notes(
         operation_name="add_notes",
         mutation_fn=_mutation,
         idempotency_key=idempotency_key,
+        request_payload={
+            "notes": [n.model_dump() for n in notes],
+            "allow_duplicates": allow_duplicates,
+        },
     )
 
 
@@ -452,6 +458,7 @@ async def delete_notes(
         operation_name="delete_notes",
         mutation_fn=_mutation,
         idempotency_key=idempotency_key,
+        request_payload={"note_ids": list(note_ids)},
     )
 
 
@@ -603,18 +610,10 @@ def _resolve_note_selection(
     note_ids: Optional[List[int]],
     query: Optional[str],
     missing_prefix: str,
+    *,
+    max_query_results: Optional[int] = None,
 ) -> Tuple[List[int], set]:
-    """Resolve a note_ids-XOR-query selection to deduplicated note IDs.
-
-    Shared by change_note_type (which adds the one-note-type rule on top) and
-    find_and_replace (which allows a selection spanning note types). Both
-    branches verify existence BEFORE any backend mutation: a bad selection
-    must fail the request in Python, never as a backend error (the registry
-    would mistake an ``InvalidInput`` for a stale handle and re-run the
-    closure once). Returns ``(nids, mids)`` — the note-type ids collected
-    along the way, so a caller enforcing a per-type rule never re-queries the
-    notes table.
-    """
+    """Resolve a note_ids-XOR-query selection to deduplicated note IDs."""
     if query is not None:
         # Client-controlled search string: %r-escape in errors/logs (CWE-117).
         try:
@@ -625,6 +624,11 @@ def _resolve_note_selection(
             raise CollectionToolError(f"Invalid search query: {exc}") from exc
         if not nids:
             raise CollectionToolError(f"No notes matched query {query!r}; nothing to change.")
+        if max_query_results is not None and len(nids) > max_query_results:
+            raise CollectionToolError(
+                f"Query {query!r} matched {len(nids)} notes, exceeding the per-request "
+                f"limit of {max_query_results}; narrow the search query."
+            )
         # Collect note.mid in bounded IN-chunks (SQLite caps host parameters,
         # and there is no per-ID get_note for large query results).
         mids: set = set()
@@ -636,11 +640,14 @@ def _resolve_note_selection(
             )
         return nids, mids
     # Dedupe preserving order: a repeated ID would inflate the changed count
-    # and reappear twice in reports.
+    # and reappear twice in reports. Chunk IN-queries for SQLite param limits (#33).
     nids = list(dict.fromkeys(int(nid) for nid in note_ids))
-    placeholders = ",".join("?" * len(nids))
-    rows = col.db.all(f"SELECT id, mid FROM notes WHERE id IN ({placeholders})", *nids)
-    found = {row[0]: row[1] for row in rows}
+    found: Dict[int, int] = {}
+    for start in range(0, len(nids), _QUERY_CHUNK):
+        chunk = nids[start : start + _QUERY_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        for row in col.db.all(f"SELECT id, mid FROM notes WHERE id IN ({placeholders})", *chunk):
+            found[row[0]] = row[1]
     missing = [nid for nid in nids if nid not in found]
     if missing:
         raise CollectionToolError(f"{missing_prefix}: note(s) not found: {missing}")
@@ -892,10 +899,21 @@ async def change_note_type(
         operation_name="change_note_type",
         mutation_fn=_mutation,
         idempotency_key=idempotency_key,
+        request_payload={
+            "new_note_type": new_note_type,
+            "note_ids": list(note_ids) if note_ids is not None else None,
+            "query": query,
+            "field_map": field_map,
+            "template_map": template_map,
+        },
     )
 
 
 # -- mass editing -------------------------------------------------------------------
+
+_FIND_AND_REPLACE_MAX_REGEX_CHARS = 500
+_FIND_AND_REPLACE_MAX_NOTES = 2000
+_FIND_AND_REPLACE_REGEX_TIMEOUT_SECONDS = 0.5
 
 
 async def find_and_replace(
@@ -910,9 +928,14 @@ async def find_and_replace(
     field_name: Optional[str] = None,
     match_case: bool = False,
     dry_run: bool = False,
+    confirm: bool = False,
     idempotency_key: Optional[str] = None,
 ) -> MutationResponse:
     """Bulk find-and-replace over the selected notes' fields (supports ``dry_run`` preview)."""
+    if regex and len(search) > _FIND_AND_REPLACE_MAX_REGEX_CHARS:
+        raise CollectionToolError(
+            f"Regular expression search patterns are limited to {_FIND_AND_REPLACE_MAX_REGEX_CHARS} characters."
+        )
     logger.info(
         "Executing find_and_replace for %r: search=%r, replacement=%r, regex=%r, "
         "field_name=%r, match_case=%r, dry_run=%r (%d note id(s), query=%r)",
@@ -923,16 +946,22 @@ async def find_and_replace(
     if dry_run:
         compiled = None
         if regex:
-            flags = 0 if match_case else re.IGNORECASE
+            flags = 0 if match_case else regex_mod.IGNORECASE
             try:
-                compiled = re.compile(search, flags)
-            except re.error as exc:
+                compiled = regex_mod.compile(search, flags)
+            except regex_mod.error as exc:
                 raise CollectionToolError(
                     f"Invalid find_and_replace regular expression: {exc}"
                 ) from exc
 
         def _preview(col) -> Dict[str, Any]:
-            nids, _mids = _resolve_note_selection(col, note_ids, query, "Cannot find and replace")
+            nids, _mids = _resolve_note_selection(
+                col,
+                note_ids,
+                query,
+                "Cannot find and replace",
+                max_query_results=_FIND_AND_REPLACE_MAX_NOTES,
+            )
             needle = search if match_case else search.lower()
             matched_notes = 0
             total_matches = 0
@@ -944,7 +973,16 @@ async def find_and_replace(
                     if field_name is not None and fname != field_name:
                         continue
                     if compiled is not None:
-                        note_hits += len(compiled.findall(val))
+                        try:
+                            matches = compiled.findall(
+                                val, timeout=_FIND_AND_REPLACE_REGEX_TIMEOUT_SECONDS
+                            )
+                        except TimeoutError as exc:
+                            raise CollectionToolError(
+                                "find_and_replace regular expression preview timed out "
+                                "(pattern too complex)."
+                            ) from exc
+                        note_hits += len(matches)
                     else:
                         hay = val if match_case else val.lower()
                         note_hits += hay.count(needle)
@@ -972,10 +1010,30 @@ async def find_and_replace(
             data=preview_data,
         )
 
+    if not confirm:
+        logger.info("find_and_replace for %r skipped: confirm=False", username)
+        return MutationResponse(
+            success=False,
+            local_status="skipped",
+            sync_status=SyncStatus(),
+            error=(
+                "This operation applies bulk text replacements across selected notes; run "
+                "dry_run=true first, then pass confirm=true to proceed (a "
+                "pre-find-and-replace snapshot backup is taken first)."
+            ),
+        )
+
     def _replace(col) -> Dict[str, Any]:
-        # Existence + dedupe only (shared resolver): mixed note types are the
-        # point of a mass edit, so no single-notetype check here.
-        nids, _mids = _resolve_note_selection(col, note_ids, query, "Cannot find and replace")
+        # Existence + dedupe + 2,000-note cap before snapshot and backend replace.
+        nids, _mids = _resolve_note_selection(
+            col,
+            note_ids,
+            query,
+            "Cannot find and replace",
+            max_query_results=_FIND_AND_REPLACE_MAX_NOTES,
+        )
+        # Fail-closed snapshot FIRST: if it raises, nothing is modified.
+        registry.snapshot_locked(col, username, "pre-find-and-replace")
         try:
             result = col.find_and_replace(
                 note_ids=nids,
@@ -995,6 +1053,7 @@ async def find_and_replace(
             "field_name": field_name,
             "regex": regex,
             "match_case": match_case,
+            "snapshot_reason": "pre-find-and-replace",
         }
 
     async def _mutation() -> Dict[str, Any]:
@@ -1005,6 +1064,15 @@ async def find_and_replace(
         operation_name="find_and_replace",
         mutation_fn=_mutation,
         idempotency_key=idempotency_key,
+        request_payload={
+            "search": search,
+            "replacement": replacement,
+            "note_ids": list(note_ids) if note_ids is not None else None,
+            "query": query,
+            "regex": regex,
+            "field_name": field_name,
+            "match_case": match_case,
+        },
     )
 
 

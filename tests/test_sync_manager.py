@@ -107,13 +107,15 @@ async def test_sync_success_records_ledger(env, monkeypatch, tmp_path):
     assert res["message"] == "Synchronization completed successfully."
     assert res["warnings"] == []
     # Credentials came from the account record
+    from src.sync_manager import EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS
+
     assert calls == [
         {
             "username": "alice",
             "email": "alice@example.com",
             "password": "ankiweb-pw",
             "full_sync_direction": None,
-            "acquire_timeout": None,  # explicit sync_now waits unbounded
+            "acquire_timeout": EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS,
         }
     ]
     # The per-user ledger recorded the success with the ledger's field shapes
@@ -195,13 +197,15 @@ async def test_sync_now_forwards_full_sync_direction_and_flag(env, monkeypatch):
     assert res["success"] is False
     assert res["full_sync_required"] is True
     assert "Synchronization error:" in res["message"]
+    from src.sync_manager import EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS
+
     assert calls == [
         {
             "username": "alice",
             "email": "alice@example.com",
             "password": "ankiweb-pw",
             "full_sync_direction": "download",
-            "acquire_timeout": None,  # explicit sync_now waits unbounded
+            "acquire_timeout": EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS,
         }
     ]
 

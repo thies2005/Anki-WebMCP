@@ -24,7 +24,7 @@ import getpass
 import os
 import sys
 
-from src.users import UserStore
+from src.users import MIN_PASSWORD_LENGTH, UserStore
 
 DEFAULT_USERS_FILE = "/data/users.json"
 
@@ -33,18 +33,35 @@ def _resolve_encryption_secret(users_path: str) -> str:
     secret = os.getenv("DATA_ENCRYPTION_KEY", "").strip() or os.getenv("SESSION_SECRET", "").strip()
     if secret:
         return secret
-    secret_file = os.path.join(os.path.dirname(users_path) or ".", ".session_secret")
-    try:
-        with open(secret_file, encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError:
-        return ""
+    candidate_dirs = [os.path.dirname(os.path.abspath(users_path)) or "."]
+    data_dir = os.getenv("DATA_DIR", "").strip() or "/data"
+    abs_data_dir = os.path.abspath(data_dir)
+    if abs_data_dir not in candidate_dirs:
+        candidate_dirs.append(abs_data_dir)
+    for directory in candidate_dirs:
+        secret_file = os.path.join(directory, ".session_secret")
+        try:
+            with open(secret_file, encoding="utf-8") as f:
+                val = f.read().strip()
+                if val:
+                    return val
+        except OSError:
+            continue
+    return ""
 
 
 def _open_store(args: argparse.Namespace) -> UserStore:
     path = args.users_file or os.getenv("USERS_FILE") or DEFAULT_USERS_FILE
+    data_dir = os.getenv("DATA_DIR", "").strip()
+    bootstrap_path = (
+        os.path.join(data_dir, "initial-admin-password.txt") if data_dir else None
+    )
     try:
-        return UserStore(path, encryption_secret=_resolve_encryption_secret(path))
+        return UserStore(
+            path,
+            encryption_secret=_resolve_encryption_secret(path),
+            bootstrap_credentials_path=bootstrap_path,
+        )
     except (OSError, ValueError) as e:
         # A missing file yields an empty store instead of raising; a corrupt or
         # unreadable one raises — for an auth store that must be loud, and here
@@ -76,6 +93,12 @@ def cmd_reset_password(args: argparse.Namespace) -> int:
     new_password = getpass.getpass(f"New password for {args.username!r}: ")
     if not new_password:
         print("ERROR: password must not be empty.", file=sys.stderr)
+        return 1
+    if not new_password.strip() or len(new_password) < MIN_PASSWORD_LENGTH:
+        print(
+            f"ERROR: password must be at least {MIN_PASSWORD_LENGTH} characters and not whitespace-only.",
+            file=sys.stderr,
+        )
         return 1
     confirm = getpass.getpass("Confirm new password: ")
     if new_password != confirm:

@@ -60,13 +60,41 @@ def _card_row(col, card) -> Dict[str, Any]:
     }
 
 
-_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
+def _strip_style_blocks(text: str) -> str:
+    """Linear-time removal of ``<style>...</style>`` blocks (avoids ReDoS on unclosed tags)."""
+    lower = text.lower()
+    if "<style" not in lower:
+        return text.strip()
+    parts: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = lower.find("<style", pos)
+        if start == -1:
+            parts.append(text[pos:])
+            break
+        after = start + 6
+        if after < n and text[after] not in (">", " ", "\t", "\n", "\r", "/"):
+            parts.append(text[pos:after])
+            pos = after
+            continue
+        tag_close = lower.find(">", after)
+        if tag_close == -1:
+            parts.append(text[pos:])
+            break
+        end = lower.find("</style>", tag_close + 1)
+        if end == -1:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:start])
+        pos = end + 8
+    return "".join(parts).strip()
 
 
 def _truncate_html(text: str, cap: int, *, strip_style: bool = False) -> Tuple[str, bool]:
     """Optionally strip ``<style>`` blocks, then truncate rendered HTML to ``cap`` chars."""
     if strip_style:
-        text = _STYLE_BLOCK_RE.sub("", text).strip()
+        text = _strip_style_blocks(text)
     if len(text) <= cap:
         return text, False
     return text[:cap], True
@@ -429,6 +457,12 @@ async def answer_card(
         operation_name="answer_card",
         mutation_fn=_mutation,
         idempotency_key=idempotency_key,
+        request_payload={
+            "card_id": card_id,
+            "rating": rating,
+            "deck": deck,
+            "elapsed_ms": elapsed_ms,
+        },
     )
 
 
@@ -468,9 +502,13 @@ def _resolve_card_selection(
             raise CollectionToolError(f"No cards matched query {query!r}; nothing to change.")
         return cids
     # Dedupe preserving order: a repeated ID would inflate the reported counts.
+    # Chunk IN-queries for SQLite parameter bounds (#33).
     cids = list(dict.fromkeys(int(cid) for cid in card_ids))
-    placeholders = ",".join("?" * len(cids))
-    found = set(col.db.list(f"SELECT id FROM cards WHERE id IN ({placeholders})", *cids))
+    found: set = set()
+    for start in range(0, len(cids), _QUERY_CHUNK):
+        chunk = cids[start : start + _QUERY_CHUNK]
+        placeholders = ",".join("?" * len(chunk))
+        found.update(col.db.list(f"SELECT id FROM cards WHERE id IN ({placeholders})", *chunk))
     missing = [cid for cid in cids if cid not in found]
     if missing:
         raise CollectionToolError(f"{missing_prefix}: card(s) not found: {missing}")

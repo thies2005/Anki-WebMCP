@@ -148,7 +148,7 @@ async def test_create_user_flash_raw_token_once_and_new_login_works(client, tmp_
 
     res = await client.post(
         "/admin/create-user",
-        data={"csrf_token": csrf, "username": "bob", "password": "bob-pw", "role": "user"},
+        data={"csrf_token": csrf, "username": "bob", "password": "bob-pw-123", "role": "user"},
     )
     assert res.status_code == 303
     assert res.headers["location"] == "/admin"
@@ -164,7 +164,7 @@ async def test_create_user_flash_raw_token_once_and_new_login_works(client, tmp_
     assert disk_store.authenticate_token(raw_token).username == "bob"
 
     # The new account can actually log in through the web form.
-    login = await login_via_form(client, "bob", "bob-pw")
+    login = await login_via_form(client, "bob", "bob-pw-123")
     assert login.status_code == 303
     assert login.headers["location"] == "/"
 
@@ -181,7 +181,7 @@ async def test_create_duplicate_username_rejected(client):
     csrf = _csrf_from(page.text)
     res = await client.post(
         "/admin/create-user",
-        data={"csrf_token": csrf, "username": "alice", "password": "x", "role": "user"},
+        data={"csrf_token": csrf, "username": "alice", "password": "alice-dup-pw", "role": "user"},
     )
     assert res.status_code == 400
     assert "Could not create user" in res.text
@@ -236,7 +236,7 @@ async def test_delete_with_typed_username_archives_data_dir(client, tmp_path):
     # bob must exist in the APP's store snapshot: create him through the app.
     res = await client.post(
         "/admin/create-user",
-        data={"csrf_token": csrf, "username": "bob", "password": "bob-pw", "role": "user"},
+        data={"csrf_token": csrf, "username": "bob", "password": "bob-pw-123", "role": "user"},
     )
     assert res.status_code == 303
     page = await client.get("/admin")

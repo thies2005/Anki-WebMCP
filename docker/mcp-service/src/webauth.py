@@ -60,7 +60,7 @@ SESSION_TTL_SECONDS = 12 * 3600
 FORCE_SECURE_COOKIES_ENV = "FORCE_SECURE_COOKIES"
 
 FIELD_SEP = "|"
-MAC_INPUT_SEP = "."
+MAC_INPUT_SEP = "|"
 NONCE_BYTES = 16
 
 
@@ -71,7 +71,7 @@ def _b64encode(data: bytes) -> str:
 
 def _b64decode(data: str) -> bytes:
     """Inverse of _b64encode; re-adds stripped padding. Raises ValueError on bad input."""
-    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+    return base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True)
 
 
 def derive_session_key(session_secret: str) -> bytes:

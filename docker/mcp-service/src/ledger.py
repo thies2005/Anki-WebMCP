@@ -34,7 +34,9 @@ one mcp-service replica per ledger file.
 """
 
 import asyncio
+import contextlib
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
@@ -55,6 +57,17 @@ MAX_KEY_LEN = 256
 # Keys are logged %r (repr escapes newlines/control chars) and truncated so a
 # client-controlled key can never split or bloat a log record (CWE-117).
 _LOG_KEY_LEN = 64
+
+
+def hash_idempotency_payload(operation: str, payload: Any) -> str:
+    """Return a deterministic SHA-256 digest binding ``operation`` and canonicalized ``payload``."""
+    canonical = json.dumps(
+        {"op": operation, "args": payload},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class IdempotencyLedger:
@@ -116,7 +129,9 @@ class IdempotencyLedger:
         """
         dir_name = os.path.dirname(self.file_path)
         if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
+            os.makedirs(dir_name, mode=0o700, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(dir_name, 0o700)
 
         temp_fd, temp_path = tempfile.mkstemp(dir=dir_name if dir_name else ".", prefix="ledger_", suffix=".tmp")
         try:
@@ -124,6 +139,7 @@ class IdempotencyLedger:
                 json.dump(self._entries, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
+            os.chmod(temp_path, 0o600)
             os.replace(temp_path, self.file_path)
         except Exception as e:
             if os.path.exists(temp_path):
@@ -135,13 +151,21 @@ class IdempotencyLedger:
             raise
 
     async def get(self, key: str) -> Optional[Dict[str, Any]]:
-        """Retrieve existing record for key if it exists."""
+        """Retrieve a shallow copy of an existing record for key if it exists."""
         if not key:
             return None
         async with self._lock:
-            return self._entries.get(key)
+            entry = self._entries.get(key)
+            return dict(entry) if entry is not None else None
 
-    async def record_success(self, key: str, data: Any) -> None:
+    async def record_success(
+        self,
+        key: str,
+        data: Any,
+        *,
+        operation: Optional[str] = None,
+        request_hash: Optional[str] = None,
+    ) -> None:
         """Record successful operation in ledger.
 
         Raises ValueError for keys longer than MAX_KEY_LEN: the per-entry
@@ -153,11 +177,16 @@ class IdempotencyLedger:
         if len(key) > MAX_KEY_LEN:
             raise ValueError(f"idempotency_key longer than {MAX_KEY_LEN} characters")
         async with self._lock:
-            self._entries[key] = {
+            entry: Dict[str, Any] = {
                 "status": "committed",
                 "data": data,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            if operation is not None:
+                entry["operation"] = operation
+            if request_hash is not None:
+                entry["request_hash"] = request_hash
+            self._entries[key] = entry
             self._evict_oldest_locked()
             # Atomic rewrite (mkstemp -> fsync -> os.replace) on a worker
             # thread so disk I/O never blocks the event loop; the ledger
@@ -166,18 +195,30 @@ class IdempotencyLedger:
             await asyncio.to_thread(self._save_atomic)
             logger.info("Recorded idempotency key %r with committed status", key[:_LOG_KEY_LEN])
 
-    async def record_failure(self, key: str, error: str) -> None:
+    async def record_failure(
+        self,
+        key: str,
+        error: str,
+        *,
+        operation: Optional[str] = None,
+        request_hash: Optional[str] = None,
+    ) -> None:
         """Record failed operation in ledger (same MAX_KEY_LEN guard as record_success)."""
         if not key:
             return
         if len(key) > MAX_KEY_LEN:
             raise ValueError(f"idempotency_key longer than {MAX_KEY_LEN} characters")
         async with self._lock:
-            self._entries[key] = {
+            entry: Dict[str, Any] = {
                 "status": "failed",
                 "error": error,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            if operation is not None:
+                entry["operation"] = operation
+            if request_hash is not None:
+                entry["request_hash"] = request_hash
+            self._entries[key] = entry
             self._evict_oldest_locked()
             # Same worker-thread rewrite discipline as record_success (the
             # ledger asyncio lock is held across the call).

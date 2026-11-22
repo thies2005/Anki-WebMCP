@@ -13,6 +13,7 @@ cap bounds both memory copies of one payload.
 import base64
 import logging
 import os
+import stat
 from typing import Any, Dict, Optional
 
 from ..errors import CollectionToolError
@@ -75,6 +76,26 @@ async def store_media_file(
     logger.info("Executing store_media_file for %r: %r (%d bytes)", username, filename, len(data))
 
     def _store(col) -> Dict[str, Any]:
+        media_dir = col.media.dir()
+        target_path = os.path.join(media_dir, filename)
+        if os.path.islink(target_path):
+            raise CollectionToolError(f"Refusing symlink media target {filename!r}.")
+        existing_size = 0
+        is_new_file = True
+        if os.path.exists(target_path) and os.path.isfile(target_path):
+            is_new_file = False
+            existing_size = os.lstat(target_path).st_size
+        _media_bytes, media_count = registry.user_media_stats(username)
+        if is_new_file and media_count >= registry.max_user_media_files:
+            raise CollectionToolError(
+                f"Per-user media file limit reached ({registry.max_user_media_files} files)."
+            )
+        total_storage = registry.user_storage_bytes(username)
+        projected = max(0, total_storage - existing_size) + len(data)
+        if projected > registry.max_user_storage_bytes:
+            raise CollectionToolError(
+                f"Per-user storage quota exceeded ({projected} > {registry.max_user_storage_bytes} bytes)."
+            )
         actual_name = col.media.write_data(filename, data)
         return {"filename": actual_name}
 
@@ -95,19 +116,36 @@ async def get_media_file(registry, username: str, filename: str) -> Dict[str, An
 
     def _read(col) -> Dict[str, Any]:
         path = os.path.join(col.media.dir(), filename)
-        if not os.path.isfile(path):
-            raise CollectionToolError(f"Media file {filename!r} not found in collection media.")
-        size = os.path.getsize(path)
-        if size > _MEDIA_MAX_BYTES:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError as exc:
             raise CollectionToolError(
-                f"Media file {filename!r} is too large to return ({size} bytes; "
-                f"limit is {_MEDIA_MAX_BYTES})."
+                f"Media file {filename!r} not found in collection media."
+            ) from exc
+        except OSError as exc:
+            raise CollectionToolError(
+                f"Media file {filename!r} cannot be opened safely: {exc}"
+            ) from exc
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise CollectionToolError(
+                    f"Media file {filename!r} is not a regular file."
+                )
+            if st.st_size > _MEDIA_MAX_BYTES:
+                raise CollectionToolError(
+                    f"Media file {filename!r} is too large to return ({st.st_size} bytes; "
+                    f"limit is {_MEDIA_MAX_BYTES})."
+                )
+            data = f.read(_MEDIA_MAX_BYTES + 1)
+        if len(data) > _MEDIA_MAX_BYTES:
+            raise CollectionToolError(
+                f"Media file {filename!r} is too large to return (limit is {_MEDIA_MAX_BYTES} bytes)."
             )
-        with open(path, "rb") as f:
-            data = f.read()
         return {
             "filename": filename,
-            "size_bytes": size,
+            "size_bytes": len(data),
             "data_base64": base64.b64encode(data).decode("ascii"),
         }
 
@@ -120,7 +158,13 @@ async def list_media_files(registry, username: str, limit: int = 200) -> Dict[st
     logger.info("Executing list_media_files for %r: limit=%d", username, limit)
 
     def _list(col) -> Dict[str, Any]:
-        names = sorted(os.listdir(col.media.dir()))
+        media_dir = col.media.dir()
+        names = sorted(
+            name
+            for name in os.listdir(media_dir)
+            if not os.path.islink(os.path.join(media_dir, name))
+            and os.path.isfile(os.path.join(media_dir, name))
+        )
         return {
             "count": min(len(names), limit),
             "total": len(names),
@@ -156,6 +200,8 @@ async def delete_media_file(
 
     def _delete(col) -> Dict[str, Any]:
         path = os.path.join(col.media.dir(), filename)
+        if os.path.islink(path):
+            raise CollectionToolError(f"Refusing symlink media file {filename!r}.")
         if not os.path.isfile(path):
             raise CollectionToolError(f"Media file {filename!r} not found in collection media.")
         registry.snapshot_locked(col, username, "pre-delete-media")
@@ -170,4 +216,5 @@ async def delete_media_file(
         operation_name="delete_media_file",
         mutation_fn=_mutation,
         idempotency_key=idempotency_key,
+        request_payload={"filename": filename},
     )

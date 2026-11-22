@@ -33,7 +33,9 @@ from typing import Dict, List, Optional, Tuple
 
 from .toolpolicy import is_valid_pattern, validate_patterns
 
+MIN_PASSWORD_LENGTH = 8
 _ENC_PREFIX = "enc:v1:"
+_ENC_V2_PREFIX = "enc:v2:"
 _ENC_KEY_DOMAIN = b"anki-mcp/users-enc/v1"
 _MAC_KEY_DOMAIN = b"anki-mcp/users-mac/v1"
 _ENC_NONCE_BYTES = 16
@@ -44,7 +46,7 @@ def _b64u_encode(data: bytes) -> str:
 
 
 def _b64u_decode(data: str) -> bytes:
-    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+    return base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True)
 
 
 def _derive_at_rest_keys(secret: str) -> Tuple[bytes, bytes]:
@@ -65,28 +67,45 @@ def _ctr_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     return b"".join(blocks)[:length]
 
 
-def encrypt_secret_field(secret: str, plaintext: str) -> str:
-    """Encrypt ``plaintext`` with Encrypt-then-MAC (``enc:v1:...``) if ``secret`` is non-empty."""
-    if not plaintext or not secret:
+def encrypt_secret_field(
+    secret: str, plaintext: str, *, aad: str = "", require_secret: bool = False
+) -> str:
+    """Encrypt ``plaintext`` with Encrypt-then-MAC (``enc:v2:...``) binding ``aad``.
+
+    Raises ``ValueError`` when ``plaintext`` is non-empty, ``secret`` is empty,
+    and ``require_secret=True``. Returns plaintext unchanged only when
+    ``require_secret=False`` (legacy/unit-test compatibility).
+    """
+    if not plaintext:
+        return plaintext
+    if not secret:
+        if require_secret:
+            raise ValueError("Cannot store sensitive user field without an encryption secret")
         return plaintext
     enc_key, mac_key = _derive_at_rest_keys(secret)
     nonce = secrets.token_bytes(_ENC_NONCE_BYTES)
     pt_bytes = plaintext.encode("utf-8")
     stream = _ctr_keystream(enc_key, nonce, len(pt_bytes))
     ct = bytes(a ^ b for a, b in zip(pt_bytes, stream))
-    mac = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
-    return f"{_ENC_PREFIX}{_b64u_encode(nonce)}:{_b64u_encode(ct)}:{_b64u_encode(mac)}"
+    mac_input = b"enc:v2:" + aad.encode("utf-8") + b"\x00" + nonce + ct
+    mac = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
+    return f"{_ENC_V2_PREFIX}{_b64u_encode(nonce)}:{_b64u_encode(ct)}:{_b64u_encode(mac)}"
 
 
-def decrypt_secret_field(secret: str, stored: str) -> str:
-    """Decrypt an ``enc:v1:...`` field, or pass through legacy unencrypted strings."""
+def decrypt_secret_field(secret: str, stored: str, *, aad: str = "") -> str:
+    """Decrypt an ``enc:v2:...`` (AAD-bound) or legacy ``enc:v1:...`` field, or pass through plaintext."""
     if not stored:
         return ""
-    if not stored.startswith(_ENC_PREFIX):
+    if stored.startswith(_ENC_V2_PREFIX):
+        is_v2 = True
+        body = stored[len(_ENC_V2_PREFIX):]
+    elif stored.startswith(_ENC_PREFIX):
+        is_v2 = False
+        body = stored[len(_ENC_PREFIX):]
+    else:
         return stored
     if not secret:
         raise ValueError("Encrypted user-store field encountered without an encryption secret")
-    body = stored[len(_ENC_PREFIX):]
     parts = body.split(":")
     if len(parts) != 3:
         raise ValueError("Malformed encrypted user-store field")
@@ -99,7 +118,11 @@ def decrypt_secret_field(secret: str, stored: str) -> str:
     if len(nonce) != _ENC_NONCE_BYTES or len(provided_mac) != 32:
         raise ValueError("Invalid encrypted user-store field parameters")
     enc_key, mac_key = _derive_at_rest_keys(secret)
-    expected_mac = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    if is_v2:
+        mac_input = b"enc:v2:" + aad.encode("utf-8") + b"\x00" + nonce + ct
+    else:
+        mac_input = nonce + ct
+    expected_mac = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
     if not hmac.compare_digest(expected_mac, provided_mac):
         raise ValueError("Encrypted user-store field failed integrity verification")
     stream = _ctr_keystream(enc_key, nonce, len(ct))
@@ -271,21 +294,40 @@ class UserStore:
         env_session = os.environ.get("SESSION_SECRET", "").strip()
         if env_session:
             return env_session
-        secret_file = os.path.join(os.path.dirname(os.path.abspath(file_path)), ".session_secret")
-        if os.path.isfile(secret_file):
-            try:
-                with open(secret_file, "r", encoding="utf-8") as f:
-                    return f.read().strip()
-            except OSError:
-                return ""
+        candidate_dirs = [os.path.dirname(os.path.abspath(file_path))]
+        data_dir = os.environ.get("DATA_DIR", "").strip() or "/data"
+        abs_data_dir = os.path.abspath(data_dir)
+        if abs_data_dir not in candidate_dirs:
+            candidate_dirs.append(abs_data_dir)
+        for directory in candidate_dirs:
+            secret_file = os.path.join(directory, ".session_secret")
+            if os.path.isfile(secret_file):
+                try:
+                    with open(secret_file, "r", encoding="utf-8") as f:
+                        val = f.read().strip()
+                        if val:
+                            return val
+                except OSError:
+                    continue
         return ""
 
-    def __init__(self, file_path: str, encryption_secret: Optional[str] = None):
+    def __init__(
+        self,
+        file_path: str,
+        encryption_secret: Optional[str] = None,
+        *,
+        bootstrap_credentials_path: Optional[str] = None,
+        require_encryption: bool = False,
+    ):
         self.file_path = file_path
-        if encryption_secret is None:
+        if not encryption_secret:
             self._encryption_secret = self._discover_encryption_secret(file_path)
         else:
             self._encryption_secret = encryption_secret.strip()
+        self._require_encryption = bool(require_encryption)
+        self._bootstrap_credentials_path = bootstrap_credentials_path or str(
+            Path(self.file_path).parent / "initial-admin-password.txt"
+        )
         self._lock = threading.RLock()
         self._users: Dict[str, User] = {}
         self._load()
@@ -314,11 +356,15 @@ class UserStore:
                     token_hash=record["token_hash"],
                     role=record["role"],
                     token_plaintext=decrypt_secret_field(
-                        self._encryption_secret, record.get("token_plaintext", "")
+                        self._encryption_secret,
+                        record.get("token_plaintext", ""),
+                        aad=f"{key}:token_plaintext",
                     ),
                     ankiweb_email=record.get("ankiweb_email", ""),
                     ankiweb_password=decrypt_secret_field(
-                        self._encryption_secret, record.get("ankiweb_password", "")
+                        self._encryption_secret,
+                        record.get("ankiweb_password", ""),
+                        aad=f"{key}:ankiweb_password",
                     ),
                     created_at=float(record.get("created_at", 0.0)),
                     # Tolerant load: records written before the session epoch
@@ -352,7 +398,7 @@ class UserStore:
         """Persist accounts atomically (mkstemp in the same dir + os.replace)."""
         dir_name = os.path.dirname(self.file_path)
         if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
+            os.makedirs(dir_name, mode=0o700, exist_ok=True)
 
         temp_fd, temp_path = tempfile.mkstemp(
             dir=dir_name if dir_name else ".", prefix="users_", suffix=".tmp"
@@ -361,15 +407,20 @@ class UserStore:
             serialized: Dict[str, Dict] = {}
             for user in self._users.values():
                 rec = asdict(user)
-                if self._encryption_secret:
-                    if rec.get("token_plaintext"):
-                        rec["token_plaintext"] = encrypt_secret_field(
-                            self._encryption_secret, rec["token_plaintext"]
-                        )
-                    if rec.get("ankiweb_password"):
-                        rec["ankiweb_password"] = encrypt_secret_field(
-                            self._encryption_secret, rec["ankiweb_password"]
-                        )
+                if rec.get("token_plaintext"):
+                    rec["token_plaintext"] = encrypt_secret_field(
+                        self._encryption_secret,
+                        rec["token_plaintext"],
+                        aad=f"{user.username}:token_plaintext",
+                        require_secret=self._require_encryption,
+                    )
+                if rec.get("ankiweb_password"):
+                    rec["ankiweb_password"] = encrypt_secret_field(
+                        self._encryption_secret,
+                        rec["ankiweb_password"],
+                        aad=f"{user.username}:ankiweb_password",
+                        require_secret=self._require_encryption,
+                    )
                 serialized[user.username] = rec
             with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
                 json.dump(serialized, f, indent=2)
@@ -520,39 +571,38 @@ class UserStore:
         logger.info("Regenerated MCP token for %r (older OAuth grants invalidated)", username)
         return raw_token
 
+    def _cleanup_bootstrap_credentials(self, reason: str) -> None:
+        """Remove plaintext initial-admin-password.txt if it exists (best-effort)."""
+        bootstrap_path = Path(self._bootstrap_credentials_path)
+        if not bootstrap_path.exists():
+            return
+        try:
+            bootstrap_path.unlink(missing_ok=True)
+            logger.info(
+                "Removed bootstrap credentials file %s after %s",
+                bootstrap_path,
+                reason,
+            )
+        except OSError as e:
+            logger.warning(
+                "Could not remove bootstrap credentials file %s after %s: %s",
+                bootstrap_path,
+                reason,
+                e,
+            )
+
     def set_password(self, username: str, new_password: str) -> None:
         with self._lock:
             user = self._get_locked(username)
             user.password_hash = hash_password(new_password)
-            # Session revocation: stamp the epoch so web cookies issued before
-            # now stop verifying (main.get_session_user consults this via
-            # webauth.session_issued_before). This is the eviction step that
-            # makes a password reset actually terminate outstanding sessions.
-            user.sessions_invalid_before = time.time()
+            # Revoke BOTH web sessions and OAuth tokens/grants on password change.
+            now = time.time()
+            user.sessions_invalid_before = now
+            user.tokens_invalid_before = now
             self._save_atomic()
-            # Audit F-12: the generated first-boot admin credentials file
-            # (initial-admin-password.txt, written by main next to this store)
-            # is a stale plaintext secret once the admin has set their own
-            # password — remove it. missing_ok keeps the common cases (explicit
-            # ADMIN_PASSWORD, non-admin users, already deleted) silent, and an
-            # OSError other than absence is logged rather than raised so a
-            # wedged volume cannot turn a password change into an error.
             if user.role == "admin":
-                bootstrap_path = Path(self.file_path).parent / "initial-admin-password.txt"
-                if bootstrap_path.exists():
-                    try:
-                        bootstrap_path.unlink(missing_ok=True)
-                        logger.info(
-                            "Removed bootstrap credentials file %s after password change", bootstrap_path
-                        )
-                    except OSError as e:
-                        logger.warning(
-                            "Could not remove bootstrap credentials file %s after "
-                            "password change: %s",
-                            bootstrap_path,
-                            e,
-                        )
-        logger.info("Updated password for %r (older web sessions invalidated)", username)
+                self._cleanup_bootstrap_credentials("password change")
+        logger.info("Updated password for %r (older web sessions and OAuth tokens invalidated)", username)
 
     def bump_sessions_invalid_before(self, username: str) -> None:
         """Stamp the account's session-revocation epoch NOW and save atomically.
@@ -615,8 +665,9 @@ class UserStore:
             raise ValueError(f"Invalid role {role!r}: must be one of {ROLES}")
         with self._lock:
             user = self._get_locked(username)
+            was_admin = user.role == "admin"
             if (
-                user.role == "admin"
+                was_admin
                 and role != "admin"
                 and sum(1 for u in self._users.values() if u.role == "admin") <= 1
             ):
@@ -626,6 +677,8 @@ class UserStore:
                 )
             user.role = role
             self._save_atomic()
+            if was_admin and role != "admin":
+                self._cleanup_bootstrap_credentials("admin demotion")
         logger.info("Set role of %r to %r", username, role)
 
     def delete_user(self, username: str) -> bool:
@@ -638,7 +691,8 @@ class UserStore:
             user = self._users.get(username)
             if user is None:
                 return False
-            if user.role == "admin" and sum(
+            was_admin = user.role == "admin"
+            if was_admin and sum(
                 1 for u in self._users.values() if u.role == "admin"
             ) <= 1:
                 raise ValueError(
@@ -646,6 +700,8 @@ class UserStore:
                 )
             del self._users[username]
             self._save_atomic()
+            if was_admin:
+                self._cleanup_bootstrap_credentials("admin deletion")
         logger.info("Deleted account %r (per-user data directories are untouched)", username)
         return True
 

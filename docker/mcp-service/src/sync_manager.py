@@ -33,6 +33,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from .collections import CollectionRegistry
 from .config import Settings, get_settings
+from .ledger import hash_idempotency_payload
+from .logging_util import redact_string
 from .models import MutationResponse, SyncStatus
 from .users import UserStore
 
@@ -55,6 +57,7 @@ _UNSYNCED_CHANGES_WARNING = (
 # timeout) — cancelling mid-sync would release the user lock while the sync
 # thread keeps writing (Collection is not thread-safe).
 PRETOOL_SYNC_ACQUIRE_TIMEOUT_SECONDS = 15.0
+EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS = 30.0
 
 
 class SyncManager:
@@ -84,6 +87,7 @@ class SyncManager:
         self._pretool_guard = asyncio.Lock()
         self._pretool_locks: Dict[str, asyncio.Lock] = {}
         self._last_pretool_sync: Dict[str, float] = {}
+        self._pretool_generations: Dict[str, int] = {}
 
     @property
     def maintenance_mode(self) -> bool:
@@ -170,12 +174,7 @@ class SyncManager:
         account is denied sync_collection by a tool rule (the rule doubles
         as the per-tool opt-out from automatic AnkiWeb egress).
         """
-        if not self.settings.sync_before_tools:
-            return
-        if self._maintenance_mode:
-            return
-        user = self.store.get_user(username)
-        if user is None or not (user.ankiweb_email and user.ankiweb_password):
+        if not self.settings.sync_before_tools or self._maintenance_mode:
             return
         async with self._pretool_guard:
             user_lock = self._pretool_locks.get(username)
@@ -184,11 +183,17 @@ class SyncManager:
                 self._pretool_locks[username] = user_lock
 
         async with user_lock:
+            if not self.settings.sync_before_tools or self._maintenance_mode:
+                return
+            user = self.store.get_user(username)
+            if user is None or not (user.ankiweb_email and user.ankiweb_password):
+                return
             ttl = self.settings.sync_before_tools_ttl_seconds
             now = time.monotonic()
             last = self._last_pretool_sync.get(username)
             if last is not None and (now - last) < ttl:
                 return
+            gen_before = self._pretool_generations.get(username, 0)
             try:
                 result = await self.registry.sync_user(
                     username,
@@ -203,18 +208,19 @@ class SyncManager:
                     logger.warning(
                         "Pre-tool sync for %r failed (tool proceeds on local data): %s",
                         username,
-                        result.get("error"),
+                        redact_string(str(result.get("error", ""))),
                     )
             except Exception as exc:
                 logger.error(
                     "Pre-tool sync for %r raised (tool proceeds on local data): %s",
                     username,
-                    exc,
+                    redact_string(str(exc)),
                 )
             finally:
-                # Stamp completion AFTER sync_user returns so concurrent
-                # calls await completion instead of reading an unstamped/early TTL.
-                self._last_pretool_sync[username] = time.monotonic()
+                # Stamp completion AFTER sync_user returns only when no TTL
+                # invalidation or drop_user bumped the generation mid-sync (#16).
+                if self._pretool_generations.get(username, 0) == gen_before:
+                    self._last_pretool_sync[username] = time.monotonic()
 
     def record_explicit_sync(self, username: str) -> None:
         """Stamp the pre-tool TTL as of NOW after a successful explicit sync.
@@ -228,14 +234,9 @@ class SyncManager:
         self._last_pretool_sync[username] = time.monotonic()
 
     def invalidate_pretool_ttl(self, username: str) -> None:
-        """Forget the user's pre-tool TTL stamp.
-
-        Called when the state the stamp described is replaced wholesale —
-        AnkiWeb credentials change (the stamped sync ran against the OLD
-        account) or a backup restore replaces the collection file — so the
-        next tool call must not skip its pre-tool sync on stale agreement.
-        """
+        """Forget the user's pre-tool TTL stamp and advance generation."""
         self._last_pretool_sync.pop(username, None)
+        self._pretool_generations[username] = self._pretool_generations.get(username, 0) + 1
 
     async def sync_now(
         self,
@@ -272,15 +273,38 @@ class SyncManager:
         warnings: List[str] = []
         ledger = self.registry.ledger(username)
 
-        # The ledger check → sync → record sequence runs under the same
-        # per-user mutation lock as execute_mutation (audit F-08): two
-        # concurrent sync_now calls sharing one idempotency key would
-        # otherwise both miss the ledger and double-sync. Different users
-        # get different locks and are never serialized against each other.
+        operation_name = "sync_collection"
+        req_hash = (
+            hash_idempotency_payload(
+                operation_name, {"full_sync_direction": full_sync_direction}
+            )
+            if idempotency_key
+            else None
+        )
+
+        # The ledger check -> sync -> record sequence runs under the same
+        # per-user mutation lock as execute_mutation (audit F-08).
         async with await self._user_mutation_lock(username):
             if idempotency_key:
                 existing = await ledger.get(idempotency_key)
                 if existing:
+                    if (
+                        existing.get("operation") is not None
+                        and existing.get("operation") != operation_name
+                    ) or (
+                        existing.get("request_hash") is not None
+                        and existing.get("request_hash") != req_hash
+                    ):
+                        conflict_msg = (
+                            f"Idempotency key conflict: key already bound to "
+                            f"{existing.get('operation')!r} with different arguments."
+                        )
+                        return {
+                            "success": False,
+                            "sync_status": SyncStatus(pre_sync="skipped", post_sync="skipped").model_dump(),
+                            "message": f"Synchronization error: {conflict_msg}",
+                            "warnings": [],
+                        }
                     status = existing.get("status")
                     if status == "committed":
                         # %r + truncate: the key is client-controlled and must never
@@ -304,15 +328,24 @@ class SyncManager:
                         }
 
             result = await self.registry.sync_user(
-                username, email, password, on_step=self._on_step(username),
+                username,
+                email,
+                password,
+                on_step=self._on_step(username),
                 full_sync_direction=full_sync_direction,
+                acquire_timeout=EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS,
             )
 
             if result.get("success"):
                 data = {"output": result.get("output", "")}
                 if idempotency_key:
                     try:
-                        await ledger.record_success(idempotency_key, data)
+                        await ledger.record_success(
+                            idempotency_key,
+                            data,
+                            operation=operation_name,
+                            request_hash=req_hash,
+                        )
                     except Exception as e:
                         logger.error(
                             "Failed to commit idempotency record for sync key %r: %s",
@@ -335,7 +368,7 @@ class SyncManager:
                     "warnings": warnings,
                 }
 
-            err_msg = str(result.get("error", "unknown error"))
+            err_msg = redact_string(str(result.get("error", "unknown error")))
             if result.get("outcome_unknown"):
                 # Network-layer failure mid-transfer: NO ledger record, and the
                 # client must learn the outcome is unknowable.
@@ -347,7 +380,12 @@ class SyncManager:
                 )
             elif idempotency_key:
                 try:
-                    await ledger.record_failure(idempotency_key, err_msg)
+                    await ledger.record_failure(
+                        idempotency_key,
+                        err_msg,
+                        operation=operation_name,
+                        request_hash=req_hash,
+                    )
                 except Exception as e:
                     logger.error(
                         "Failed to record idempotency failure for sync key %r: %s",
@@ -403,6 +441,8 @@ class SyncManager:
         """
         async with self._pretool_guard:
             self._last_pretool_sync.pop(username, None)
+            self._pretool_locks.pop(username, None)
+            self._pretool_generations[username] = self._pretool_generations.get(username, 0) + 1
         async with self._locks_guard:
             self._mutation_locks.pop(username, None)
 
@@ -412,6 +452,7 @@ class SyncManager:
         operation_name: str,
         mutation_fn: Callable[[], Awaitable[Any]],
         idempotency_key: Optional[str] = None,
+        request_payload: Optional[Any] = None,
     ) -> MutationResponse:
         """Execute a state-mutating operation with per-user write-safety semantics:
 
@@ -435,12 +476,35 @@ class SyncManager:
                 error="Worker is currently in maintenance mode; writes are paused.",
             )
 
+        req_hash = (
+            hash_idempotency_payload(operation_name, request_payload)
+            if idempotency_key
+            else None
+        )
+
         async with await self._user_mutation_lock(username):
             ledger = self.registry.ledger(username)
 
             if idempotency_key:
                 existing = await ledger.get(idempotency_key)
                 if existing:
+                    if (
+                        existing.get("operation") is not None
+                        and existing.get("operation") != operation_name
+                    ) or (
+                        existing.get("request_hash") is not None
+                        and existing.get("request_hash") != req_hash
+                    ):
+                        return MutationResponse(
+                            success=False,
+                            local_status="failed",
+                            sync_status=SyncStatus(pre_sync="skipped", post_sync="skipped"),
+                            error=(
+                                f"Idempotency key conflict: key already used for "
+                                f"{existing.get('operation')!r} with different arguments."
+                            ),
+                            warnings=[],
+                        )
                     status = existing.get("status")
                     if status == "committed":
                         # %r + truncate: the key is client-controlled and must
@@ -474,7 +538,7 @@ class SyncManager:
                 local_status = "committed"
             except Exception as e:
                 local_status = "failed"
-                err_msg = str(e)
+                err_msg = redact_string(str(e))
                 # %r (not %s): err_msg embeds client-controlled content VERBATIM
                 # (e.g. a find_and_replace regex=true pattern inside a backend
                 # regex parse error) — %s would let one tool call author
@@ -483,7 +547,12 @@ class SyncManager:
                 logger.error("Local mutation '%s' failed: %r", operation_name, err_msg)
                 if idempotency_key:
                     try:
-                        await ledger.record_failure(idempotency_key, err_msg)
+                        await ledger.record_failure(
+                            idempotency_key,
+                            err_msg,
+                            operation=operation_name,
+                            request_hash=req_hash,
+                        )
                     except Exception as ledger_exc:
                         logger.error(
                             "Failed to record idempotency failure for key %r: %s",
@@ -501,7 +570,12 @@ class SyncManager:
 
             if idempotency_key:
                 try:
-                    await ledger.record_success(idempotency_key, local_data)
+                    await ledger.record_success(
+                        idempotency_key,
+                        local_data,
+                        operation=operation_name,
+                        request_hash=req_hash,
+                    )
                 except Exception as e:
                     logger.error(
                         "Failed to commit idempotency record for key %r: %s",

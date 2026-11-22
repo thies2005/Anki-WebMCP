@@ -73,7 +73,7 @@ async def test_literal_replace_moves_content_via_note_ids(env):
 
     res = await note_tools.find_and_replace(
         manager, reg, "alva", search="colour", replacement="color",
-        note_ids=[nid1, nid2, nid3],
+        note_ids=[nid1, nid2, nid3], confirm=True,
     )
     assert res.success is True, res.error
     assert res.local_status == "committed"
@@ -85,9 +85,8 @@ async def test_literal_replace_moves_content_via_note_ids(env):
     values = await _fronts(reg, "alva", [nid1, nid2, nid3])
     assert values == {nid1: "the color red", nid2: "another color", nid3: "no match here"}
 
-    # Plain content edit (same class as update_note_fields): no confirm gate
-    # and NO snapshot.
-    assert _backup_reasons(reg, "alva") == []
+    # Live replacement takes a pre-find-and-replace safety snapshot first.
+    assert _backup_reasons(reg, "alva") == ["pre-find-and-replace"]
 
 
 @pytest.mark.asyncio
@@ -99,7 +98,7 @@ async def test_literal_replace_via_query_selection(env):
 
     res = await note_tools.find_and_replace(
         manager, reg, "berit", search="colour", replacement="color",
-        query="Front:colour*",
+        query="Front:colour*", confirm=True,
     )
     assert res.success is True, res.error
     assert res.data["changed"] == 2
@@ -118,7 +117,7 @@ async def test_regex_replace_references_capture_groups(env):
 
     res = await note_tools.find_and_replace(
         manager, reg, "cecilia", search=r"Chapter (\d+):", replacement=r"Kapitel $1 —",
-        note_ids=[nid], regex=True,
+        note_ids=[nid], regex=True, confirm=True,
     )
     assert res.success is True, res.error
     assert res.data["changed"] == 1
@@ -133,7 +132,7 @@ async def test_match_case_misses_case_differing_text(env):
     # Case-sensitive search misses the capitalized occurrence entirely ...
     strict = await note_tools.find_and_replace(
         manager, reg, "dagmar", search="colour", replacement="color",
-        note_ids=[nid], match_case=True,
+        note_ids=[nid], match_case=True, confirm=True,
     )
     assert strict.success is True, strict.error
     assert strict.data["changed"] == 0
@@ -142,6 +141,7 @@ async def test_match_case_misses_case_differing_text(env):
     # ... while the default (case-insensitive) replaces it.
     loose = await note_tools.find_and_replace(
         manager, reg, "dagmar", search="colour", replacement="color", note_ids=[nid],
+        confirm=True,
     )
     assert loose.success is True, loose.error
     assert loose.data["changed"] == 1
@@ -155,7 +155,7 @@ async def test_field_name_scopes_the_replace_to_one_field(env):
 
     res = await note_tools.find_and_replace(
         manager, reg, "erik", search="target", replacement="done",
-        note_ids=[nid], field_name="Back",
+        note_ids=[nid], field_name="Back", confirm=True,
     )
     assert res.success is True, res.error
     assert res.data["changed"] == 1
@@ -172,7 +172,7 @@ async def test_zero_matches_is_a_successful_noop(env):
 
     res = await note_tools.find_and_replace(
         manager, reg, "fredrik", search="no-such-substring", replacement="x",
-        note_ids=[nid],
+        note_ids=[nid], confirm=True,
     )
     assert res.success is True
     assert res.local_status == "committed"
@@ -180,7 +180,7 @@ async def test_zero_matches_is_a_successful_noop(env):
     assert res.data["selected"] == 1
     assert res.data["changed"] == 0
     assert (await _fronts(reg, "fredrik", [nid]))[nid] == "stable content"
-    assert _backup_reasons(reg, "fredrik") == []
+    assert _backup_reasons(reg, "fredrik") == ["pre-find-and-replace"]
 
 
 @pytest.mark.asyncio
@@ -190,7 +190,7 @@ async def test_unknown_note_ids_are_a_clean_error_before_the_backend(env):
 
     res = await note_tools.find_and_replace(
         manager, reg, "gunilla", search="real", replacement="x",
-        note_ids=[nid, 12345],
+        note_ids=[nid, 12345], confirm=True,
     )
     assert res.success is False and res.local_status == "failed"
     assert "note(s) not found" in res.error
@@ -222,7 +222,7 @@ async def test_invalid_regex_backend_error_stays_single_line_in_logs(env, caplog
     with caplog.at_level(logging.INFO):
         res = await note_tools.find_and_replace(
             manager, reg, "ivar", search=forged, replacement="x",
-            note_ids=[nid], regex=True,
+            note_ids=[nid], regex=True, confirm=True,
         )
 
     # The failure surfaces to the client with the diagnostic intact (a JSON
@@ -259,7 +259,7 @@ async def test_replace_selection_spans_two_note_types(env):
 
     res = await note_tools.find_and_replace(
         manager, reg, "hilda", search="colour", replacement="color",
-        note_ids=[basic_id, cloze_id],
+        note_ids=[basic_id, cloze_id], confirm=True,
     )
 
     assert res.success is True, res.error

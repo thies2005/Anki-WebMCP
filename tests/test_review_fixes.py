@@ -105,10 +105,10 @@ async def test_delete_guard_race_after_archive_returns_400_with_disclosure(revie
             data={"username": "root", "confirm_username": "root", "csrf_token": csrf},
         )
     assert r.status_code == 400
-    assert "already archived" in r.text
-    # archive divergence is real: the data dir moved to deleted/
-    deleted = list((data_dir / "deleted").glob("root-*"))
-    assert deleted, "expected the archive to have happened before the guard fired"
+    assert "Cannot delete" in r.text
+    # Account record deletion runs BEFORE archiving (#6): nothing moved to deleted/.
+    deleted = list((data_dir / "deleted").glob("root-*")) if (data_dir / "deleted").exists() else []
+    assert not deleted, "refused delete_user must not archive the user's data directory"
     monkeypatch.setattr(app_store, "delete_user", original_delete)
 
 

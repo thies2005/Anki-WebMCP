@@ -100,8 +100,8 @@ def test_user_store_encrypts_secrets_at_rest_and_migrates_legacy_plaintext(tmp_p
     store.set_ankiweb_credentials("alice", "alice@example.com", "super-secret-ankiweb-pw")
 
     raw_disk = json.loads(Path(users_path).read_text(encoding="utf-8"))["alice"]
-    assert raw_disk["token_plaintext"].startswith("enc:v1:")
-    assert raw_disk["ankiweb_password"].startswith("enc:v1:")
+    assert raw_disk["token_plaintext"].startswith("enc:v2:")
+    assert raw_disk["ankiweb_password"].startswith("enc:v2:")
     assert raw_token not in raw_disk["token_plaintext"]
     assert "super-secret-ankiweb-pw" not in raw_disk["ankiweb_password"]
 
@@ -141,12 +141,12 @@ def test_user_store_encrypts_secrets_at_rest_and_migrates_legacy_plaintext(tmp_p
     assert migrated.get("alice").ankiweb_email == ""
     assert migrated.get("alice").ankiweb_password == ""
     migrated_disk = json.loads(Path(legacy_path).read_text(encoding="utf-8"))["alice"]
-    assert migrated_disk["token_plaintext"].startswith("enc:v1:")
+    assert migrated_disk["token_plaintext"].startswith("enc:v2:")
 
 
 def test_encrypt_decrypt_helper_rejects_missing_secret():
     ct = encrypt_secret_field("secret-a", "hello")
-    assert ct.startswith("enc:v1:")
+    assert ct.startswith("enc:v2:")
     assert decrypt_secret_field("secret-a", ct) == "hello"
     with pytest.raises(ValueError, match="encryption secret"):
         decrypt_secret_field("", ct)
@@ -426,7 +426,7 @@ async def test_mcp_tool_improvements_resources_and_prompts(tmp_path):
         fetched = await note_tools.get_note(reg, "alice", nid)
         assert fetched["fields"]["Front"] == "Hello world"
 
-        # Actual find_and_replace with idempotency_key deduplicates retries.
+        # Actual find_and_replace with confirm=True & idempotency_key deduplicates retries.
         real_edit = await note_tools.find_and_replace(
             sm,
             reg,
@@ -434,9 +434,11 @@ async def test_mcp_tool_improvements_resources_and_prompts(tmp_path):
             search="Hello",
             replacement="Hi",
             note_ids=[nid],
+            confirm=True,
             idempotency_key="far-1",
         )
         assert real_edit.data["changed"] == 1
+        assert real_edit.data["snapshot_reason"] == "pre-find-and-replace"
         replay = await note_tools.find_and_replace(
             sm,
             reg,
@@ -444,6 +446,7 @@ async def test_mcp_tool_improvements_resources_and_prompts(tmp_path):
             search="Hello",
             replacement="Hi",
             note_ids=[nid],
+            confirm=True,
             idempotency_key="far-1",
         )
         assert any("replay" in w.lower() for w in replay.warnings)

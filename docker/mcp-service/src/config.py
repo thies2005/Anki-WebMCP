@@ -68,6 +68,15 @@ class Settings:
     # configurable via env; values <= 0 are refused at Settings construction.
     mcp_max_sessions: int = field(default_factory=lambda: _env_int_min("MCP_MAX_SESSIONS", 16, 1))
     mcp_session_idle_timeout: int = field(default_factory=lambda: _env_int_min("MCP_SESSION_IDLE_TIMEOUT", 300, 1))
+    mcp_max_body_bytes: int = field(default_factory=lambda: _env_int_min("MCP_MAX_BODY_BYTES", 8 * 1024 * 1024, 1024))
+    public_base_url: str = field(default_factory=lambda: _env_str("PUBLIC_BASE_URL", "").strip().rstrip("/"))
+    allowed_hosts: str = field(default_factory=lambda: _env_str("ALLOWED_HOSTS", "").strip())
+    max_user_storage_mb: int = field(default_factory=lambda: _env_int_min("MAX_USER_STORAGE_MB", 512, 1))
+    max_user_media_files: int = field(default_factory=lambda: _env_int_min("MAX_USER_MEDIA_FILES", 5000, 1))
+    health_min_free_mb: int = field(default_factory=lambda: _env_int_min("HEALTH_MIN_FREE_MB", 100, 0))
+    deleted_archive_retention_days: int = field(
+        default_factory=lambda: _env_int_min("DELETED_ARCHIVE_RETENTION_DAYS", 30, 0)
+    )
     # Pre-tool AnkiWeb sync: run a full two-way sync with AnkiWeb ahead of
     # every MCP tool call — pulling the account's remote state so tools
     # always operate on current data AND pushing the local changes made

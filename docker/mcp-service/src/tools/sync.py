@@ -31,11 +31,23 @@ async def sync_collection(
     )
 
 
+def _mask_email(email: str) -> str:
+    """Mask an email local-part for status output (e.g. ``a***@example.com``)."""
+    if not email:
+        return ""
+    if "@" not in email:
+        return "***"
+    local, domain = email.split("@", 1)
+    prefix = local[0] if local else ""
+    return f"{prefix}***@{domain}"
+
+
 async def get_sync_status(sync_manager: SyncManager, username: str) -> Dict[str, Any]:
     """Inspect AnkiWeb sync configuration and cooldown state without triggering a network sync."""
     logger.info("Executing get_sync_status for %r", username)
     user = sync_manager.store.get_user(username)
-    ankiweb_email = user.ankiweb_email if user is not None else ""
+    raw_email = user.ankiweb_email if user is not None else ""
+    ankiweb_email = _mask_email(raw_email)
     configured = bool(user is not None and user.ankiweb_email and user.ankiweb_password)
     last_stamp = sync_manager._last_pretool_sync.get(username)
     last_age = round(max(0.0, time.monotonic() - last_stamp), 1) if last_stamp is not None else None

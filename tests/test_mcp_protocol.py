@@ -491,7 +491,13 @@ async def test_sync_collection_tool_supports_full_sync_direction(app_with_users,
     calls = []
 
     async def fake_sync_user(
-        username, email, password, endpoint=None, on_step=None, full_sync_direction=None
+        username,
+        email,
+        password,
+        endpoint=None,
+        on_step=None,
+        full_sync_direction=None,
+        acquire_timeout=None,
     ):
         calls.append(full_sync_direction)
         if full_sync_direction is None:

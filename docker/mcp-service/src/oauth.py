@@ -95,6 +95,10 @@ MAX_CLIENTS = 250
 MAX_CLIENT_NAME_CHARS = 128
 MAX_REDIRECT_URIS_PER_CLIENT = 8
 MAX_REDIRECT_URI_CHARS = 512
+MAX_CODES_PER_USER = 20
+MAX_STATE_CHARS = 512
+MAX_ROTATED_REFRESH_HISTORY = 1000
+ROTATED_REFRESH_TTL_SECONDS = 7 * 86400
 
 # Pre-auth body cap for the OAuth endpoints, mirroring main.MAX_FORM_BODY_BYTES
 # (which cannot be imported here without a circular import): the OAuth routes
@@ -203,19 +207,20 @@ _VALID_HOST_RE = re.compile(
 )
 
 
-def public_base_url(request: Request) -> str:
+def public_base_url(request: Request, configured_base_url: str = "") -> str:
     """Externally visible origin for this deployment, never with a trailing
     slash so callers can safely build ``f"{base}/path"`` discovery URLs.
 
-    ``PUBLIC_BASE_URL`` wins when set. Otherwise the origin is derived from
-    the ASGI scope: the scheme comes from ``request.url.scheme`` — never from
-    the raw ``X-Forwarded-Proto`` header, because Uvicorn's
-    ProxyHeadersMiddleware populates the scope scheme only when the peer IP
-    is trusted (FORWARDED_ALLOW_IPS) — and the Host header's first
-    comma-separated component must match :data:`_VALID_HOST_RE` (with an
-    in-range port) or the host falls back to ``localhost``.
+    ``configured_base_url`` (``Settings.public_base_url``) / ``PUBLIC_BASE_URL``
+    wins when set. Otherwise the origin is derived from the ASGI scope: the
+    scheme comes from ``request.url.scheme`` — never from the raw
+    ``X-Forwarded-Proto`` header, because Uvicorn's ProxyHeadersMiddleware
+    populates the scope scheme only when the peer IP is trusted
+    (FORWARDED_ALLOW_IPS) — and the Host header's first comma-separated
+    component must match :data:`_VALID_HOST_RE` (with an in-range port) or the
+    host falls back to ``localhost``.
     """
-    configured = os.environ.get("PUBLIC_BASE_URL", "").strip()
+    configured = configured_base_url.strip() or os.environ.get("PUBLIC_BASE_URL", "").strip()
     if configured:
         return configured.rstrip("/")
 
@@ -240,15 +245,18 @@ def public_base_url(request: Request) -> str:
 def _redirect_uri_allowed(uri: str) -> bool:
     """Registration-time rule: https anywhere, http only for loopback hosts.
 
-    Fragments are rejected outright (OAuth forbids them in redirect URIs —
-    they never reach the server, so a registered fragment is unusable and
-    only invites confusion).
+    Fragments, ASCII control characters, whitespace, and embedded userinfo
+    (``user:pass@host``) are rejected outright.
     """
+    if not uri or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in uri):
+        return False
     try:
         parsed = urlparse(uri)
     except ValueError:
         return False
     if not parsed.netloc or parsed.fragment:
+        return False
+    if parsed.username is not None or parsed.password is not None:
         return False
     if parsed.scheme == "https":
         return True
@@ -317,10 +325,14 @@ class OAuthStore:
     def __init__(self, file_path: str):
         self.file_path = file_path
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
+        self._state_seq = 0
+        self._written_seq = 0
         self._clients: Dict[str, dict] = {}
         self._refresh: Dict[str, dict] = {}
         self._access: Dict[str, dict] = {}
         self._codes: Dict[str, dict] = {}
+        self._rotated_refresh: Dict[str, Tuple[str, str, float]] = {}
         self._load()
 
     # -- persistence ---------------------------------------------------------
@@ -365,43 +377,59 @@ class OAuthStore:
             self.file_path,
         )
 
-    def _save_atomic(self) -> None:
-        """Persist state atomically (mkstemp in the same dir + fsync + os.replace)."""
-        dir_name = os.path.dirname(self.file_path)
-        if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
+    def _snapshot_locked(self) -> Tuple[int, dict]:
+        """Caller holds ``_lock``. Produce a deep-copied JSON-serializable state snapshot."""
+        self._state_seq += 1
+        now = time.time()
+        payload = {
+            "clients": {
+                k: {**v, "redirect_uris": list(v.get("redirect_uris", []))}
+                for k, v in self._clients.items()
+            },
+            "refresh_tokens": {k: dict(v) for k, v in self._refresh.items()},
+            "access_tokens": {
+                k: dict(v)
+                for k, v in self._access.items()
+                if float(v.get("expires_at", 0.0)) > now
+            },
+        }
+        return self._state_seq, payload
 
-        temp_fd, temp_path = tempfile.mkstemp(
-            dir=dir_name if dir_name else ".", prefix="oauth_", suffix=".tmp"
-        )
-        try:
-            now = time.time()
-            live_access = {
-                k: v for k, v in self._access.items() if float(v.get("expires_at", 0.0)) > now
-            }
-            with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "clients": self._clients,
-                        "refresh_tokens": self._refresh,
-                        "access_tokens": live_access,
-                    },
-                    f,
-                    indent=2,
-                )
-                f.flush()
-                os.fsync(f.fileno())
-            # mkstemp already creates the file 0o600; re-assert in case of umask oddities.
-            os.chmod(temp_path, 0o600)
-            os.replace(temp_path, self.file_path)
-        except Exception as e:
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
-            logger.error("Failed to atomically save OAuth state to %s: %s", self.file_path, e)
-            raise
+    def _write_snapshot_atomic(self, seq: int, payload: dict) -> None:
+        """Persist a snapshot outside ``_lock`` under ``_save_lock``, skipping superseded seqs."""
+        with self._save_lock:
+            if seq <= self._written_seq:
+                return
+            dir_name = os.path.dirname(self.file_path)
+            if dir_name:
+                os.makedirs(dir_name, mode=0o700, exist_ok=True)
+
+            temp_fd, temp_path = tempfile.mkstemp(
+                dir=dir_name if dir_name else ".", prefix="oauth_", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                # mkstemp already creates the file 0o600; re-assert in case of umask oddities.
+                os.chmod(temp_path, 0o600)
+                os.replace(temp_path, self.file_path)
+                self._written_seq = seq
+            except Exception as e:
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                logger.error("Failed to atomically save OAuth state to %s: %s", self.file_path, e)
+                raise
+
+    def _save_atomic(self) -> None:
+        """Snapshot under ``_lock`` and persist atomically under ``_save_lock``."""
+        with self._lock:
+            seq, payload = self._snapshot_locked()
+        self._write_snapshot_atomic(seq, payload)
 
     # -- clients -------------------------------------------------------------
 
@@ -412,23 +440,33 @@ class OAuthStore:
 
         The MAX_CLIENTS bound is decided HERE — check, evict, add — under the
         store lock, so concurrent registrations cannot race past the cap. At
-        capacity the oldest client that no live refresh grant references is
-        evicted to make room (self-healing: anonymous registration poisoning
-        cannot permanently brick /register); when every registered client is
-        still referenced by a refresh grant there is nothing safe to evict and
-        None is returned (the caller answers invalid_client_metadata).
+        capacity the oldest client that no live refresh grant, authorization
+        code, or active access token references is evicted to make room.
         """
         client_id = secrets.token_urlsafe(16)
+        now = time.time()
         record = {
             "client_id": client_id,
             "client_name": client_name,
             "redirect_uris": list(redirect_uris),
             "token_endpoint_auth_method": token_endpoint_auth_method,
-            "created_at": time.time(),
+            "created_at": now,
         }
         with self._lock:
             if len(self._clients) >= MAX_CLIENTS:
-                referenced = {rec.get("client_id") for rec in self._refresh.values()}
+                referenced = (
+                    {rec.get("client_id") for rec in self._refresh.values()}
+                    | {
+                        rec.get("client_id")
+                        for rec in self._codes.values()
+                        if float(rec.get("expires_at", 0.0)) > now
+                    }
+                    | {
+                        rec.get("client_id")
+                        for rec in self._access.values()
+                        if float(rec.get("expires_at", 0.0)) > now
+                    }
+                )
                 candidates = sorted(
                     (
                         (known_id, known_record)
@@ -447,7 +485,8 @@ class OAuthStore:
                     evicted_id,
                 )
             self._clients[client_id] = record
-            self._save_atomic()
+            seq, snapshot = self._snapshot_locked()
+        self._write_snapshot_atomic(seq, snapshot)
         logger.info(
             "Registered OAuth client %r (%d redirect URIs)", client_id, len(record["redirect_uris"])
         )
@@ -484,6 +523,18 @@ class OAuthStore:
         """Mint a single-use authorization code bound to the consented request."""
         with self._lock:
             self.purge_expired_codes()
+            user_codes = [
+                (c, rec) for c, rec in self._codes.items() if rec.get("username") == username
+            ]
+            while len(user_codes) >= MAX_CODES_PER_USER:
+                oldest_c, _ = min(user_codes, key=lambda kv: kv[1].get("expires_at", 0.0))
+                del self._codes[oldest_c]
+                user_codes = [(c, rec) for c, rec in user_codes if c != oldest_c]
+                logger.warning(
+                    "OAuth per-user code cap (%d) reached for %r: evicted soonest-expiring code",
+                    MAX_CODES_PER_USER,
+                    username,
+                )
             if len(self._codes) >= self.MAX_CODES:
                 oldest, _record = min(
                     self._codes.items(), key=lambda kv: kv[1].get("expires_at", 0.0)
@@ -495,6 +546,7 @@ class OAuthStore:
                     self.MAX_CODES,
                 )
             code = secrets.token_urlsafe(32)
+            now = time.time()
             self._codes[code] = {
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
@@ -502,10 +554,9 @@ class OAuthStore:
                 "scope": scope,
                 "code_challenge": code_challenge,
                 # Audit F-02: lets the token exchange refuse codes minted
-                # before the user's revocation epochs (password reset, token
-                # regeneration, account recreation).
-                "created_at": time.time(),
-                "expires_at": time.time() + CODE_TTL_SECONDS,
+                # before the user's revocation epochs.
+                "created_at": now,
+                "expires_at": now + CODE_TTL_SECONDS,
             }
         logger.info("Issued authorization code for %r (client %r)", username, client_id)
         return code
@@ -549,11 +600,15 @@ class OAuthStore:
         are in-memory only (nothing to persist); removed refresh/access tokens
         are persisted immediately so a restart cannot resurrect them.
         """
+        snapshot_info = None
         with self._lock:
             self._codes = {
                 code: record
                 for code, record in self._codes.items()
                 if record.get("username") != username
+            }
+            self._rotated_refresh = {
+                th: info for th, info in self._rotated_refresh.items() if info[1] != username
             }
             stale_refresh = [
                 token_hash
@@ -570,8 +625,9 @@ class OAuthStore:
             for token_hash in stale_access:
                 del self._access[token_hash]
             if stale_refresh or stale_access:
-                self._save_atomic()
-        if stale_refresh or stale_access:
+                snapshot_info = self._snapshot_locked()
+        if snapshot_info is not None:
+            self._write_snapshot_atomic(*snapshot_info)
             logger.info(
                 "Dropped OAuth state for %r (%d refresh grant(s), %d access token(s), codes included)",
                 username,
@@ -592,11 +648,32 @@ class OAuthStore:
             record = self._refresh.get(_hash_refresh_token(raw_token))
         return dict(record) if record is not None else None
 
+    def _record_rotated_refresh_locked(self, token_hash: str, grant_id: str, username: str) -> None:
+        now = time.time()
+        cutoff = now - ROTATED_REFRESH_TTL_SECONDS
+        stale = [k for k, v in self._rotated_refresh.items() if v[2] < cutoff]
+        for k in stale:
+            del self._rotated_refresh[k]
+        while len(self._rotated_refresh) >= MAX_ROTATED_REFRESH_HISTORY:
+            del self._rotated_refresh[next(iter(self._rotated_refresh))]
+        self._rotated_refresh[token_hash] = (grant_id, username, now)
+
+    def _revoke_grant_id_locked(self, grant_id: str) -> bool:
+        removed = False
+        for k in [k for k, v in self._refresh.items() if v.get("grant_id") == grant_id]:
+            del self._refresh[k]
+            removed = True
+        for k in [k for k, v in self._access.items() if v.get("grant_id") == grant_id]:
+            del self._access[k]
+            removed = True
+        return removed
+
     def issue_refresh(self, username: str, client_id: str) -> str:
         """Mint a refresh token; only its sha256 is persisted. Returns the raw value."""
         with self._lock:
             raw = self._store_refresh_locked(username, client_id)
-            self._save_atomic()
+            seq, snapshot = self._snapshot_locked()
+        self._write_snapshot_atomic(seq, snapshot)
         logger.info("Issued refresh token for %r (client %r)", username, client_id)
         return raw
 
@@ -605,31 +682,43 @@ class OAuthStore:
     ) -> Optional[Tuple[str, dict]]:
         """Consume ``raw_token`` and issue a fresh one; None on any rejection.
 
-        The presented token is deleted BEFORE anything else, so replaying an
-        already-rotated token fails instead of double-spending it. All
-        validation happens BEFORE the replacement is minted, so a rejected
-        rotation (unknown token, wrong client_id, or a record older than
-        ``min_created_at`` — the account's revocation epoch) leaves nothing
-        behind: no orphaned replacement token is persisted.
+        Presented tokens are burned on disk even when validation fails (wrong
+        client or pre-epoch), and reuse of a previously rotated refresh token
+        revokes its entire ``grant_id``.
         """
         if not isinstance(raw_token, str) or not raw_token:
             return None
+        token_hash = _hash_refresh_token(raw_token)
+        snapshot_info = None
+        result = None
         with self._lock:
-            record = self._refresh.pop(_hash_refresh_token(raw_token), None)
+            record = self._refresh.pop(token_hash, None)
             if record is None:
-                return None
-            if record.get("client_id") != expected_client_id:
-                return None
-            if float(record.get("created_at", 0.0)) < min_created_at:
-                return None
-            grant_id = record.get("grant_id") or secrets.token_urlsafe(16)
-            new_raw = self._store_refresh_locked(
-                record["username"], record["client_id"], grant_id=grant_id
-            )
-            self._save_atomic()
-        out = dict(record)
-        out["grant_id"] = grant_id
-        return new_raw, out
+                reused = self._rotated_refresh.get(token_hash)
+                if reused is not None:
+                    gid, owner, _ts = reused
+                    if self._revoke_grant_id_locked(gid):
+                        snapshot_info = self._snapshot_locked()
+                    logger.warning(
+                        "OAuth refresh token reuse detected for %r (grant %r); revoked grant",
+                        owner,
+                        gid,
+                    )
+            elif record.get("client_id") != expected_client_id or float(record.get("created_at", 0.0)) < min_created_at:
+                snapshot_info = self._snapshot_locked()
+            else:
+                grant_id = record.get("grant_id") or secrets.token_urlsafe(16)
+                self._record_rotated_refresh_locked(token_hash, grant_id, record["username"])
+                new_raw = self._store_refresh_locked(
+                    record["username"], record["client_id"], grant_id=grant_id
+                )
+                snapshot_info = self._snapshot_locked()
+                out = dict(record)
+                out["grant_id"] = grant_id
+                result = (new_raw, out)
+        if snapshot_info is not None:
+            self._write_snapshot_atomic(*snapshot_info)
+        return result
 
     def _store_refresh_locked(
         self, username: str, client_id: str, grant_id: Optional[str] = None
@@ -701,7 +790,8 @@ class OAuthStore:
         with self._lock:
             refresh_raw = self._store_refresh_locked(username, client_id, grant_id=grant_id)
             access_raw, expires_in = self._store_access_locked(username, client_id, grant_id, scope)
-            self._save_atomic()
+            seq, snapshot = self._snapshot_locked()
+        self._write_snapshot_atomic(seq, snapshot)
         logger.info("Issued OAuth tokens for %r (client %r)", username, client_id)
         return access_raw, refresh_raw, expires_in
 
@@ -714,25 +804,40 @@ class OAuthStore:
         """Atomically rotate a refresh token and mint a fresh bound access token."""
         if not isinstance(raw_refresh, str) or not raw_refresh:
             return None
+        token_hash = _hash_refresh_token(raw_refresh)
+        snapshot_info = None
+        result = None
         with self._lock:
-            record = self._refresh.pop(_hash_refresh_token(raw_refresh), None)
+            record = self._refresh.pop(token_hash, None)
             if record is None:
-                return None
-            if record.get("client_id") != expected_client_id:
-                return None
-            if float(record.get("created_at", 0.0)) < min_created_at:
-                return None
-            grant_id = record.get("grant_id") or secrets.token_urlsafe(16)
-            new_refresh = self._store_refresh_locked(
-                record["username"], record["client_id"], grant_id=grant_id
-            )
-            access_raw, expires_in = self._store_access_locked(
-                record["username"], record["client_id"], grant_id, SCOPE
-            )
-            self._save_atomic()
-        out = dict(record)
-        out["grant_id"] = grant_id
-        return access_raw, new_refresh, expires_in, out
+                reused = self._rotated_refresh.get(token_hash)
+                if reused is not None:
+                    gid, owner, _ts = reused
+                    if self._revoke_grant_id_locked(gid):
+                        snapshot_info = self._snapshot_locked()
+                    logger.warning(
+                        "OAuth refresh token reuse detected for %r (grant %r); revoked grant",
+                        owner,
+                        gid,
+                    )
+            elif record.get("client_id") != expected_client_id or float(record.get("created_at", 0.0)) < min_created_at:
+                snapshot_info = self._snapshot_locked()
+            else:
+                grant_id = record.get("grant_id") or secrets.token_urlsafe(16)
+                self._record_rotated_refresh_locked(token_hash, grant_id, record["username"])
+                new_refresh = self._store_refresh_locked(
+                    record["username"], record["client_id"], grant_id=grant_id
+                )
+                access_raw, expires_in = self._store_access_locked(
+                    record["username"], record["client_id"], grant_id, SCOPE
+                )
+                snapshot_info = self._snapshot_locked()
+                out = dict(record)
+                out["grant_id"] = grant_id
+                result = (access_raw, new_refresh, expires_in, out)
+        if snapshot_info is not None:
+            self._write_snapshot_atomic(*snapshot_info)
+        return result
 
     def authenticate_access_token(self, raw_token: str) -> Optional[dict]:
         """Resolve an OAuth access token to ``{"username", "client_id", "grant_id", ...}``."""
@@ -748,13 +853,16 @@ class OAuthStore:
                 return None
             return dict(record)
 
-    def list_user_grants(self, username: str) -> List[dict]:
-        """Return active OAuth grants for ``username`` sorted newest-first."""
+    def list_user_grants(self, username: str, min_created_at: float = 0.0) -> List[dict]:
+        """Return active OAuth grants for ``username`` postdating ``min_created_at``, sorted newest-first."""
         with self._lock:
             grants: List[dict] = []
             seen_gids: set[str] = set()
             for token_hash, record in self._refresh.items():
                 if record.get("username") != username:
+                    continue
+                created_at = float(record.get("created_at") or 0.0)
+                if created_at < min_created_at:
                     continue
                 gid = record.get("grant_id") or f"legacy:{token_hash[:12]}"
                 if gid in seen_gids:
@@ -768,7 +876,7 @@ class OAuthStore:
                         "grant_id": gid,
                         "client_id": client_id,
                         "client_name": str(client_name),
-                        "created_at": float(record.get("created_at") or 0.0),
+                        "created_at": created_at,
                     }
                 )
         grants.sort(key=lambda g: g["created_at"], reverse=True)
@@ -778,6 +886,7 @@ class OAuthStore:
         """Revoke an OAuth grant (all its refresh and access tokens) for ``username``."""
         if not grant_id:
             return False
+        snapshot_info = None
         with self._lock:
             removed = False
             for token_hash, record in list(self._refresh.items()):
@@ -794,8 +903,9 @@ class OAuthStore:
                     del self._access[token_hash]
                     removed = True
             if removed:
-                self._save_atomic()
-        if removed:
+                snapshot_info = self._snapshot_locked()
+        if snapshot_info is not None:
+            self._write_snapshot_atomic(*snapshot_info)
             logger.info("Revoked OAuth grant %r for %r", grant_id, username)
         return removed
 
@@ -859,10 +969,12 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
     an already-serving app.
     """
 
-    register_limiter = SlidingWindowRateLimiter(max_requests=300, window_seconds=3600)
+    register_limiter = SlidingWindowRateLimiter(max_requests=20, window_seconds=3600)
     token_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=300)
+    authorize_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=300)
     app.state.oauth_register_limiter = register_limiter
     app.state.oauth_token_limiter = token_limiter
+    app.state.oauth_authorize_limiter = authorize_limiter
 
     def _client_ip(request: Request) -> str:
         return request.client.host if request.client else "unknown"
@@ -924,6 +1036,9 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
             or _param(params, "code_challenge_method") != "S256"
         ):
             return None, PlainTextResponse("PKCE S256 code_challenge is required", status_code=400)
+        state = _param(params, "state")
+        if len(state) > MAX_STATE_CHARS:
+            return None, PlainTextResponse("state parameter too long", status_code=400)
         values = {
             "client_id": client_id,
             "redirect_uri": redirect_uri,
@@ -932,7 +1047,7 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
             # scope, so a client requesting e.g. "admin openid" must not get
             # it back as a privilege claim.
             "scope": SCOPE,
-            "state": _param(params, "state"),
+            "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
         }
@@ -942,12 +1057,17 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
 
     async def protected_resource_metadata(request: Request) -> JSONResponse:
         """RFC 9728: this is the protected resource; here is its authorization server."""
-        base = public_base_url(request)
-        return JSONResponse({"resource": f"{base}/mcp", "authorization_servers": [base]})
+        base = public_base_url(request, settings.public_base_url)
+        norm_mcp = "/" + settings.mcp_path.strip("/")
+        resource_url = base if norm_mcp == "/" else f"{base}{norm_mcp}"
+        return JSONResponse(
+            {"resource": resource_url, "authorization_servers": [base]},
+            headers={"Cache-Control": "no-store", "Vary": "Host"},
+        )
 
     async def authorization_server_metadata(request: Request) -> JSONResponse:
-        """The authorization server's metadata (base URL is proxy-header aware)."""
-        base = public_base_url(request)
+        """The authorization server's metadata (base URL is configured or proxy-aware)."""
+        base = public_base_url(request, settings.public_base_url)
         return JSONResponse(
             {
                 "issuer": base,
@@ -959,7 +1079,8 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
                 "token_endpoint_auth_methods_supported": ["none"],
                 "code_challenge_methods_supported": ["S256"],
                 "scopes_supported": [SCOPE],
-            }
+            },
+            headers={"Cache-Control": "no-store", "Vary": "Host"},
         )
 
     # -- dynamic client registration (RFC 7591) ---------------------------------
@@ -1027,6 +1148,18 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
             return RedirectResponse(f"/login?next={quote(target, safe='')}", status_code=302)
         session_value = request.cookies.get(SESSION_COOKIE_NAME, "")
         csrf_token = issue_csrf(session_value)
+        parsed_redir = urlparse(values_or_error["redirect_uri"])
+        redir_origin = f"{parsed_redir.scheme}://{parsed_redir.netloc}" if parsed_redir.netloc else "'none'"
+        consent_csp = (
+            "default-src 'none'; "
+            "style-src 'self'; "
+            "script-src 'self'; "
+            "img-src 'self'; "
+            "base-uri 'self'; "
+            "frame-ancestors 'none'; "
+            "object-src 'none'; "
+            f"form-action 'self' {redir_origin}"
+        )
         return HTMLResponse(
             _consent_page(
                 str(client.get("client_name", "")),
@@ -1034,7 +1167,7 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
                 csrf_token,
                 username=username,
             ),
-            headers=_NO_STORE_HEADERS,
+            headers={"Content-Security-Policy": consent_csp, **_NO_STORE_HEADERS},
         )
 
     async def authorize_post(request: Request) -> Response:
@@ -1060,6 +1193,12 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
             return RedirectResponse("/login", status_code=302)
         if not verify_csrf(session_value, _param(form, "csrf_token")):
             return PlainTextResponse("Invalid or missing CSRF token.", status_code=403)
+        if not authorize_limiter.allow(f"{username}:{_client_ip(request)}"):
+            return PlainTextResponse(
+                "Too many authorization attempts; please wait before trying again.",
+                status_code=429,
+                headers={"Retry-After": "60", **_NO_STORE_HEADERS},
+            )
         client, values_or_error = _validate_authorize(form)
         if client is None:
             return values_or_error
@@ -1140,19 +1279,15 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
                 {"error": "invalid_grant"}, status_code=400, headers=_NO_STORE_HEADERS
             )
         username = redeemed["username"]
-        # Audit F-02: a code minted before a revocation epoch is dead. The
-        # gate mirrors the refresh path's epoch logic: password reset via
-        # sessions_invalid_before, token regeneration via
-        # tokens_invalid_before, and account recreation via created_at (the
-        # F-01 floor). Unknown account -> inf rejects outright, so a code
-        # cannot outlive the account it was consented for.
+        # Audit F-02 + #15: codes postdate account creation and token/password
+        # revocation epochs; web logout (sessions_invalid_before) must NOT
+        # sever OAuth authorization flows.
         user = user_store.get_user(username)
         if user is None:
             cutoff = float("inf")
         else:
             cutoff = max(
                 float(user.created_at or 0.0),
-                float(user.sessions_invalid_before or 0.0),
                 float(user.tokens_invalid_before or 0.0),
             )
         if user is None or float(redeemed.get("created_at") or 0.0) < cutoff:
@@ -1208,7 +1343,6 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
                 else max(
                     float(user.created_at or 0.0),
                     float(user.tokens_invalid_before or 0.0),
-                    float(user.sessions_invalid_before or 0.0),
                 )
             )
         # Audit F-14: the rotation (when it succeeds) fsyncs oauth_state.json;
@@ -1226,7 +1360,6 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
             if user is None or float(record.get("created_at", 0.0)) < max(
                 float(user.created_at or 0.0),
                 float(user.tokens_invalid_before or 0.0),
-                float(user.sessions_invalid_before or 0.0),
             ):
                 # Revoke the just-minted grant if epochs moved concurrently.
                 if record.get("grant_id"):

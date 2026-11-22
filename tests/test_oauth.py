@@ -304,19 +304,7 @@ async def test_refresh_token_rotation(app, client):
     assert rotated["expires_in"] == 3600
     assert rotated["refresh_token"] != old_refresh
 
-    # The old refresh token is dead (rotation burns it)...
-    replay = await client.post(
-        "/oauth/token",
-        data={
-            "grant_type": "refresh_token",
-            "client_id": registered,
-            "refresh_token": old_refresh,
-        },
-    )
-    assert replay.status_code == 400
-    assert replay.json() == {"error": "invalid_grant"}
-
-    # ...and the newly issued one works.
+    # Normal chained rotation works BEFORE any replay...
     again = await client.post(
         "/oauth/token",
         data={
@@ -329,6 +317,32 @@ async def test_refresh_token_rotation(app, client):
     assert again.json()["access_token"] != rotated["access_token"]
     assert again.json()["access_token"] != app.state.anki_store.peek_token("alice")
     assert again.json()["expires_in"] == 3600
+    latest_refresh = again.json()["refresh_token"]
+
+    # Replaying an already-rotated refresh token fails AND revokes the entire
+    # grant (OAuth 2.1 reuse detection, H-2)...
+    replay = await client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "client_id": registered,
+            "refresh_token": old_refresh,
+        },
+    )
+    assert replay.status_code == 400
+    assert replay.json() == {"error": "invalid_grant"}
+
+    # ...so the descendant refresh token is now revoked as well.
+    revoked = await client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "client_id": registered,
+            "refresh_token": latest_refresh,
+        },
+    )
+    assert revoked.status_code == 400
+    assert revoked.json() == {"error": "invalid_grant"}
 
 
 # -- 8. WWW-Authenticate metadata pointer ------------------------------------------------
@@ -736,12 +750,9 @@ async def test_epoch_rejected_refresh_mints_no_replacement(app, client, tmp_path
     assert res.json() == {"error": "invalid_grant"}
     assert "access_token" not in res.json()
 
-    # No orphaned replacement was minted: the persisted record count is
-    # unchanged and nothing in the store postdates the revocation epoch (the
-    # presented pre-epoch token is burned, so nothing survives at all).
+    # Pre-epoch token was burned on disk too (H-2) so restart cannot resurrect it.
     after = json.loads(state_file.read_text())["refresh_tokens"]
-    assert len(after) == len(before)
-    assert all(float(rec["created_at"]) < epoch for rec in after.values())
+    assert len(after) == 0
     assert len(store._refresh) == 0
 
 

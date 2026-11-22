@@ -4,22 +4,30 @@ import logging
 import re
 from typing import Any
 
+_SECRET_KV_KEYS_PATTERN = (
+    r"api[_-]?key|key|token|auth|password|secret|hkey|"
+    r"code_verifier|refresh_token|access_token|client_secret|"
+    r"ankiweb_password|token_plaintext|anki_session|anki_flash|anki_prelogin|"
+    r"authorization|x-api-key|set-cookie|cookie"
+)
+
 # Sensitive patterns to redact
 _PATTERNS = [
-    # Authorization header: Bearer <token>
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9_\-\.]{6,}", re.IGNORECASE), r"\1[REDACTED]"),
+    # Authorization header: Bearer <token> (RFC 6750 charset: A-Z a-z 0-9 - . _ ~ + / =)
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/=]{6,}", re.IGNORECASE), r"\1[REDACTED]"),
     # Basic auth
     (re.compile(r"(Basic\s+)[A-Za-z0-9+/=]{6,}", re.IGNORECASE), r"\1[REDACTED]"),
-    # Key-value pairs with a QUOTED value — "password": "my secret pass".
-    # Audit F-13: these run BEFORE the bare-token pattern below, which only
-    # matches up to the first whitespace and used to leave the tail of a
-    # quoted secret ("[REDACTED] secret pass") in the log. Order matters: the
-    # quoted patterns consume the whole value, so the bare pattern only ever
-    # sees what they left (an already-redacted marker, idempotently).
-    (re.compile(r'(["\']?(?:api[_-]?key|key|token|auth|password|secret|hkey)["\']?\s*[:=]\s*")([^"]*)(")', re.IGNORECASE), r'\1[REDACTED]\3'),
-    (re.compile(r'(["\']?(?:api[_-]?key|key|token|auth|password|secret|hkey)["\']?\s*[:=]\s*\')([^\']*)(\')', re.IGNORECASE), r'\1[REDACTED]\3'),
-    # Key-value pairs, bare unquoted value: key=..., token=..., apiKey=...
-    (re.compile(r'(["\']?(?:api[_-]?key|key|token|auth|password|secret|hkey)["\']?\s*[:=]\s*["\']?)([^"\'\s,;&]+)(["\']?)', re.IGNORECASE), r'\1[REDACTED]\3'),
+    # Cookie / Set-Cookie HTTP header lines
+    (re.compile(r"(\b(?:Set-Cookie|Cookie)\s*:\s*)(?![\"'])([^\r\n]+)", re.IGNORECASE), r"\1[REDACTED]"),
+    # App cookies appearing in name=value form anywhere
+    (re.compile(r"\b(anki_session|anki_flash|anki_prelogin)(\s*=\s*)([^;\s\"',&]+)", re.IGNORECASE), r"\1\2[REDACTED]"),
+    # Key-value pairs with a QUOTED value — "password": "my \"secret\" pass".
+    # Audit F-13 + #28: escape-aware quoted patterns run BEFORE the bare pattern.
+    (re.compile(r'((?<![A-Za-z0-9_])["\']?(?:' + _SECRET_KV_KEYS_PATTERN + r')["\']?\s*[:=]\s*")((?:\\.|[^"\\])*)(")', re.IGNORECASE), r'\1[REDACTED]\3'),
+    (re.compile(r"((?<![A-Za-z0-9_])[\"']?(?:" + _SECRET_KV_KEYS_PATTERN + r")[\"']?\s*[:=]\s*')((?:\\.|[^'\\])*)(')", re.IGNORECASE), r"\1[REDACTED]\3"),
+    # Key-value pairs, bare unquoted value: key=..., token=..., code_verifier=...
+    # Exclude "Bearer ..." / "Basic ..." auth scheme prefixes handled above.
+    (re.compile(r'((?<![A-Za-z0-9_])["\']?(?:' + _SECRET_KV_KEYS_PATTERN + r')["\']?\s*[:=]\s*["\']?)(?!Bearer\b|Basic\b)([^"\'\s,;&]+)(["\']?)', re.IGNORECASE), r'\1[REDACTED]\3'),
 ]
 
 # C0/C1 control characters EXCEPT the structural newline (\n): NUL, BEL, ESC
@@ -43,6 +51,7 @@ _SENSITIVE_KEYS = {
     "hkey", "authorization", "x-api-key",
     "refresh_token", "access_token", "code_verifier", "ankiweb_password",
     "token_plaintext", "client_secret",
+    "anki_session", "anki_flash", "anki_prelogin", "cookie", "set-cookie",
 }
 
 

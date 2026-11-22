@@ -64,7 +64,7 @@ SECRET = "test-session-secret"
 ALICE_PASSWORD = "correct-horse"
 
 PRELOGIN_TOKEN_RE = re.compile(
-    rf'name="{PRELOGIN_FIELD_NAME}" value="([A-Za-z0-9_\-]+\|[0-9a-f]{{64}})"'
+    rf'name="{PRELOGIN_FIELD_NAME}" value="([A-Za-z0-9_\-]+\|\d+\|[0-9a-f]{{64}})"'
 )
 CSRF_RE = re.compile(r'name="csrf_token" value="([0-9a-f]{64})"')
 
@@ -166,19 +166,21 @@ def _just_after(t: float) -> float:
 
 def test_prelogin_round_trip_and_rejections():
     token = _issue_prelogin(SECRET)
-    nonce, sep, mac = token.partition("|")
-    assert sep and nonce and len(mac) == 64
+    parts = token.split("|")
+    assert len(parts) == 3
+    nonce, expiry_str, mac = parts
+    assert nonce and expiry_str.isdigit() and len(mac) == 64
     assert _verify_prelogin(SECRET, token) is True
-    # Wrong domain secret, tampered MAC, tampered nonce, and malformed shapes
-    # all fail closed.
+    # Wrong domain secret, tampered MAC, tampered expiry, expired, malformed fail closed.
     assert _verify_prelogin("other-secret", token) is False
-    assert _verify_prelogin(SECRET, nonce + "|" + "0" * 64) is False
+    assert _verify_prelogin(SECRET, f"{nonce}|{expiry_str}|{'0' * 64}") is False
+    assert _verify_prelogin(SECRET, _issue_prelogin(SECRET, ttl_seconds=-1)) is False
     flipped = token[:-1] + ("0" if token[-1] != "0" else "1")
     assert _verify_prelogin(SECRET, flipped) is False
-    for bad in ("", "abc", "|abcdef", nonce + "|", nonce):
+    for bad in ("", "abc", "|abcdef", nonce + "|", nonce, f"{nonce}|{mac}"):
         assert _verify_prelogin(SECRET, bad) is False
     # Non-ASCII segments can never match the ASCII-only format: no raise.
-    assert _verify_prelogin(SECRET, "néon|" + "a" * 64) is False
+    assert _verify_prelogin(SECRET, f"néon|{expiry_str}|" + "a" * 64) is False
     assert _verify_prelogin("", token) is False
     # Every mint is unique (random nonce).
     assert _issue_prelogin(SECRET) != _issue_prelogin(SECRET)
@@ -188,7 +190,7 @@ def test_prelogin_key_is_domain_separated_from_session_signing():
     # A prelogin token must not verify when the session-secret key material is
     # confused: the HMAC is taken under the dedicated anki-mcp/prelogin/v1 key.
     token = _issue_prelogin(SECRET)
-    nonce, _, mac = token.partition("|")
+    nonce, _exp, mac = token.split("|")
     session_mac = _sign(derive_session_key(SECRET), nonce, "0", "1", "x")
     assert mac != _b64encode(session_mac)
 
@@ -444,7 +446,7 @@ async def test_login_with_mismatched_prelogin_rejected_403(client):
 @pytest.mark.asyncio
 async def test_login_with_bad_mac_prelogin_rejected_403(client):
     await client.get("/login")
-    forged = "forged-nonce|" + "0" * 64  # well-formed, wrong HMAC
+    forged = f"forged-nonce|{int(time.time()) + 600}|{'0' * 64}"  # well-formed, wrong HMAC
     client.cookies.clear()
     client.cookies.set(PRELOGIN_COOKIE_NAME, forged)
     res = await client.post(
@@ -690,7 +692,15 @@ async def test_portal_sync_runs_again_when_maintenance_mode_ends(app, client, mo
     app.state.anki_store.set_ankiweb_credentials("alice", "user@example.com", "anki-pw")
     calls = []
 
-    async def _fake_sync(username, email, password, endpoint=None, on_step=None, full_sync_direction=None):
+    async def _fake_sync(
+        username,
+        email,
+        password,
+        endpoint=None,
+        on_step=None,
+        full_sync_direction=None,
+        acquire_timeout=None,
+    ):
         calls.append(username)
         return {"success": True, "output": "ok", "outcome_unknown": False}
 

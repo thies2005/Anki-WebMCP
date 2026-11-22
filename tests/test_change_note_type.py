@@ -532,15 +532,22 @@ async def test_change_note_type_idempotency_key_replays_cached_result(env):
         e for e in reg.list_backups("sven") if e["reason"] == "pre-change-note-type"
     ]
 
-    # Same key, DIFFERENT payload: the ledger replays the cached result without
-    # changing the second note or taking another snapshot.
+    # Same key, SAME payload: the ledger replays the cached result without
+    # taking another snapshot; a mismatched payload with the same key is
+    # rejected so an idempotency key cannot silently alias a different note.
     replay = await note_tools.change_note_type(
-        manager, reg, "sven", "TgtVocab", note_ids=[nid2], confirm=True, idempotency_key="ct-once"
+        manager, reg, "sven", "TgtVocab", note_ids=[nid1], confirm=True, idempotency_key="ct-once"
     )
     assert replay.success is True
     assert replay.local_status == "committed"
     assert replay.data == first.data
     assert "Idempotent operation replay" in (replay.warnings or [""])[0]
+
+    conflict = await note_tools.change_note_type(
+        manager, reg, "sven", "TgtVocab", note_ids=[nid2], confirm=True, idempotency_key="ct-once"
+    )
+    assert conflict.success is False
+    assert "Idempotency key conflict" in (conflict.error or "")
     assert await reg.run("sven", lambda col: col.get_note(nid2).note_type()["name"]) == "SrcVocab"
     assert [
         e for e in reg.list_backups("sven") if e["reason"] == "pre-change-note-type"

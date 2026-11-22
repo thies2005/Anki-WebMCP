@@ -4,6 +4,37 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+_MAX_FIELDS_PER_NOTE = 50
+_MAX_FIELD_NAME_CHARS = 100
+_MAX_FIELD_VALUE_BYTES = 256 * 1024
+_MAX_TOTAL_NOTE_FIELD_BYTES = 1024 * 1024
+
+
+def _validate_note_fields_dict(v: Dict[str, str], *, empty_message: str) -> Dict[str, str]:
+    if not v:
+        raise ValueError(empty_message)
+    if len(v) > _MAX_FIELDS_PER_NOTE:
+        raise ValueError(f"Notes are limited to {_MAX_FIELDS_PER_NOTE} fields.")
+    total_bytes = 0
+    for fname, fval in v.items():
+        if not isinstance(fname, str) or not fname.strip():
+            raise ValueError("Field names must not be empty.")
+        if len(fname) > _MAX_FIELD_NAME_CHARS:
+            raise ValueError(f"Field name is limited to {_MAX_FIELD_NAME_CHARS} characters.")
+        _reject_control_chars(fname, "Field name")
+        val_bytes = len(fval.encode("utf-8"))
+        if val_bytes > _MAX_FIELD_VALUE_BYTES:
+            raise ValueError(
+                f"Field {fname!r} exceeds the {_MAX_FIELD_VALUE_BYTES // 1024} KiB limit."
+            )
+        total_bytes += val_bytes
+    if total_bytes > _MAX_TOTAL_NOTE_FIELD_BYTES:
+        raise ValueError(
+            f"Combined note fields exceed the {_MAX_TOTAL_NOTE_FIELD_BYTES // 1024} KiB limit."
+        )
+    return v
+
+
 class NoteInput(BaseModel):
     """Specification of a new note to create.
 
@@ -58,9 +89,16 @@ class NoteInput(BaseModel):
     @field_validator("fields")
     @classmethod
     def validate_fields(cls, v: Dict[str, str]) -> Dict[str, str]:
+        return _validate_note_fields_dict(
+            v, empty_message="Fields dict must contain at least one field."
+        )
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, v: List[str]) -> List[str]:
         if not v:
-            raise ValueError("Fields dict must contain at least one field.")
-        return v
+            return v
+        return validate_tag_list(v)
 
 
 class AddNotesInput(BaseModel):
@@ -97,9 +135,9 @@ class UpdateNoteFieldsInput(BaseModel):
     @field_validator("fields")
     @classmethod
     def validate_fields(cls, v: Dict[str, str]) -> Dict[str, str]:
-        if not v:
-            raise ValueError("At least one field to update must be provided.")
-        return v
+        return _validate_note_fields_dict(
+            v, empty_message="At least one field to update must be provided."
+        )
 
 
 class SearchNotesInput(BaseModel):
@@ -545,6 +583,10 @@ class FindAndReplaceInput(BaseModel):
         False,
         description="Preview match counts and sample note IDs without modifying any notes",
     )
+    confirm: bool = Field(
+        False,
+        description="Must be true to apply live replacements when dry_run=false (a pre-find-and-replace snapshot is taken first)",
+    )
     idempotency_key: Optional[str] = Field(
         None,
         max_length=256,
@@ -576,6 +618,8 @@ class FindAndReplaceInput(BaseModel):
     @model_validator(mode="after")
     def exactly_one_selection(self) -> "FindAndReplaceInput":
         _exactly_one_selection(self.note_ids, self.query)
+        if self.regex and len(self.search) > 500:
+            raise ValueError("Regular expression search patterns are limited to 500 characters.")
         return self
 
 

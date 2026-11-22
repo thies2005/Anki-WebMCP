@@ -254,7 +254,7 @@ async def test_find_and_replace_invalid_regex_is_a_clean_tool_error(env):
     nid = await reg.run("pia", _add_basic_note, "the colour red")
 
     res = await note_tools.find_and_replace(
-        manager, reg, "pia", search="(", replacement="x", note_ids=[nid], regex=True
+        manager, reg, "pia", search="(", replacement="x", note_ids=[nid], regex=True, confirm=True
     )
     assert res.success is False
     assert res.local_status == "failed"
@@ -469,7 +469,8 @@ async def test_force_secure_cookie_values_enable_secure_attribute(tmp_path, monk
             login = await _secure_login_response(client)
             assert login.status_code == 303, login.text
             jar = SimpleCookie()
-            jar.load(login.headers["set-cookie"])
+            for hdr in login.headers.get_list("set-cookie"):
+                jar.load(hdr)
             assert SESSION_COOKIE_NAME in jar
             assert jar[SESSION_COOKIE_NAME]["secure"], (
                 f"FORCE_SECURE_COOKIES={value!r} must set the Secure attribute"
@@ -491,7 +492,8 @@ async def test_default_keeps_session_cookie_non_secure(tmp_path, monkeypatch):
             login = await login_via_form(client, "alice", ALICE_PASSWORD)
             assert login.status_code == 303
             jar = SimpleCookie()
-            jar.load(login.headers["set-cookie"])
+            for hdr in login.headers.get_list("set-cookie"):
+                jar.load(hdr)
             assert SESSION_COOKIE_NAME in jar
             assert not jar[SESSION_COOKIE_NAME]["secure"]
 

@@ -113,25 +113,63 @@ class ToolPolicyStore:
         self.file_path = file_path
         self._lock = threading.RLock()
         self._patterns: List[str] = []
+        self._corrupt: bool = False
         self._load()
 
     def _load(self) -> None:
+        self._corrupt = False
         if not os.path.exists(self.file_path):
             return
         try:
             with open(self.file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            raw = data.get("disabled_tool_patterns", []) if isinstance(data, dict) else []
-            if isinstance(raw, list):
-                # Tolerant: drop anything malformed rather than refusing boot.
-                self._patterns = [r for r in raw if isinstance(r, str) and is_valid_pattern(r)]
-                logger.info(
-                    "Loaded %d global tool rule(s) from %s", len(self._patterns), self.file_path
+            if not isinstance(data, dict):
+                self._corrupt = True
+                self._patterns = []
+                logger.error(
+                    "Corrupt tool policy at %s (expected JSON object); failing closed (all tools denied)",
+                    self.file_path,
                 )
-            else:
-                logger.warning("Malformed tool policy at %s; starting with no rules", self.file_path)
+                return
+            if "disabled_tool_patterns" not in data:
+                self._corrupt = True
+                self._patterns = []
+                logger.error(
+                    "Malformed tool policy at %s (missing disabled_tool_patterns); failing closed",
+                    self.file_path,
+                )
+                return
+            raw = data.get("disabled_tool_patterns")
+            if not isinstance(raw, list):
+                self._corrupt = True
+                self._patterns = []
+                logger.error(
+                    "Malformed tool policy at %s (disabled_tool_patterns must be a list); failing closed",
+                    self.file_path,
+                )
+                return
+            invalid = [r for r in raw if not (isinstance(r, str) and is_valid_pattern(r))]
+            if invalid:
+                self._corrupt = True
+                self._patterns = []
+                logger.error(
+                    "Corrupt tool policy at %s (%d invalid rule entry/entries); failing closed",
+                    self.file_path,
+                    len(invalid),
+                )
+                return
+            self._patterns = list(raw)
+            logger.info(
+                "Loaded %d global tool rule(s) from %s", len(self._patterns), self.file_path
+            )
         except (OSError, ValueError) as e:
-            logger.error("Unreadable tool policy at %s (%s); starting with no rules", self.file_path, e)
+            self._corrupt = True
+            self._patterns = []
+            logger.error(
+                "Unreadable tool policy at %s (%s); failing closed (all tools denied)",
+                self.file_path,
+                e,
+            )
 
     def _save_atomic(self) -> None:
         dir_name = os.path.dirname(self.file_path)
@@ -156,6 +194,11 @@ class ToolPolicyStore:
             logger.error("Failed to atomically save tool policy to %s: %s", self.file_path, e)
             raise
 
+    def is_corrupt(self) -> bool:
+        """True when an existing tool_policy.json could not be parsed or validated."""
+        with self._lock:
+            return self._corrupt
+
     def get_patterns(self) -> List[str]:
         """The global rules as a copy (callers never mutate store state)."""
         with self._lock:
@@ -170,5 +213,6 @@ class ToolPolicyStore:
         with self._lock:
             self._patterns = validated
             self._save_atomic()
+            self._corrupt = False
         logger.info("Global tool rules updated: %d pattern(s)", len(validated))
         return list(validated)

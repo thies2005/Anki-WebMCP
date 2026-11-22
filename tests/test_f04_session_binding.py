@@ -7,7 +7,7 @@ by ``AuthMiddleware`` in ``src/auth.py``):
   when presented by another account — no cross-user session theft;
 - a same-account session whose token hash has since changed is closed and
   answered 401, so no transport outlives the token that created it;
-- a per-user cap (``MCP_MAX_SESSIONS_PER_USER``, default 16, clamped to
+- a per-user cap (``MCP_MAX_SESSIONS_PER_USER``, default 4, clamped to
   ``1..max_sessions``) evicts the account's OWN least-recently-used session
   instead of letting one account pin the global session pool;
 - token regeneration, password reset and account deletion (portal and admin
@@ -87,7 +87,7 @@ class _FakeSDK:
 def test_max_per_user_defaults_and_clamping(monkeypatch, tmp_path):
     store = UserStore(str(tmp_path / "u.json"))
     monkeypatch.delenv("MCP_MAX_SESSIONS_PER_USER", raising=False)
-    assert BoundedSessionManager(_FakeSDK(), store, "/mcp", 64).max_per_user == 16
+    assert BoundedSessionManager(_FakeSDK(), store, "/mcp", 64).max_per_user == 4
     monkeypatch.setenv("MCP_MAX_SESSIONS_PER_USER", "0")
     assert BoundedSessionManager(_FakeSDK(), store, "/mcp", 64).max_per_user == 1
     monkeypatch.setenv("MCP_MAX_SESSIONS_PER_USER", "-5")

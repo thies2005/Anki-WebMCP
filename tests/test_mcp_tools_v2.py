@@ -709,15 +709,23 @@ async def test_delete_notes_idempotency_key_replays_cached_result(env):
         e for e in reg.list_backups("ivan") if e["reason"].startswith("pre-delete-notes")
     ]
 
-    # Same key, DIFFERENT payload: the ledger must replay the cached result
-    # without deleting anything new or taking another snapshot.
-    replay = await note_tools.delete_notes(
+    # Same key, SAME payload: replays cached result cleanly.
+    replay_same = await note_tools.delete_notes(
+        manager, reg, "ivan", [nid1], confirm=True, idempotency_key="del-once"
+    )
+    assert replay_same.success is True
+    assert replay_same.local_status == "committed"
+    assert replay_same.data == first.data
+    assert "Idempotent operation replay" in (replay_same.warnings or [""])[0]
+
+    # Same key, DIFFERENT payload: refused as an idempotency conflict without
+    # modifying collection or overwriting the stored ledger entry (#12).
+    conflict = await note_tools.delete_notes(
         manager, reg, "ivan", [nid2], confirm=True, idempotency_key="del-once"
     )
-    assert replay.success is True
-    assert replay.local_status == "committed"
-    assert replay.data == first.data
-    assert "Idempotent operation replay" in (replay.warnings or [""])[0]
+    assert conflict.success is False
+    assert conflict.local_status == "failed"
+    assert "conflict" in (conflict.error or "").lower()
     still = await note_tools.get_note(reg, "ivan", nid2)
     assert still["fields"]["Front"] == "r2"
     assert [

@@ -346,7 +346,15 @@ async def test_sync_full_sync_failure_offers_direction_choice_and_retry(client, 
 
     calls = []
 
-    async def fake_sync_user(username, email, password, endpoint=None, on_step=None, full_sync_direction=None):
+    async def fake_sync_user(
+        username,
+        email,
+        password,
+        endpoint=None,
+        on_step=None,
+        full_sync_direction=None,
+        acquire_timeout=None,
+    ):
         calls.append({"username": username, "full_sync_direction": full_sync_direction})
         if full_sync_direction is None:
             return {

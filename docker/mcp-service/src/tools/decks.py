@@ -16,6 +16,7 @@ from ..models import DECK_CONFIG_UPDATE_KEYS, MutationResponse, SyncStatus, Upda
 from ..sync_manager import SyncManager
 
 logger = logging.getLogger("anki_mcp.tools.decks")
+_QUERY_CHUNK = 500
 
 
 def _list_decks_impl(col) -> List[Dict[str, Any]]:
@@ -90,6 +91,8 @@ async def rename_deck(
 
     def _rename(col) -> Dict[str, Any]:
         _require_deck(col, deck_id)
+        if deck_id == 1 and "::" in new_name:
+            raise CollectionToolError("Default deck cannot be moved under a parent deck.")
         old_name = col.decks.name(deck_id)
         # Fail-closed snapshot FIRST: if it raises, the rename never runs.
         registry.snapshot_locked(col, username, "pre-rename-deck")
@@ -140,10 +143,15 @@ async def delete_deck(
         deck_name = col.decks.name(deck_id)
         # child_ids walks the whole subtree (probed: 'A' with A::B::C yields both).
         deck_ids = [deck_id, *col.decks.child_ids(deck_name)]
-        placeholders = ", ".join("?" for _ in deck_ids)
-        cards_removed = int(
-            col.db.scalar(f"SELECT COUNT() FROM cards WHERE did IN ({placeholders})", *deck_ids) or 0
-        )
+        if 1 in deck_ids:
+            raise CollectionToolError("Default deck cannot be deleted.")
+        cards_removed = 0
+        for start in range(0, len(deck_ids), _QUERY_CHUNK):
+            chunk = deck_ids[start : start + _QUERY_CHUNK]
+            placeholders = ", ".join("?" for _ in chunk)
+            cards_removed += int(
+                col.db.scalar(f"SELECT COUNT() FROM cards WHERE did IN ({placeholders})", *chunk) or 0
+            )
         # Fail-closed snapshot FIRST: if it raises, nothing is deleted.
         registry.snapshot_locked(col, username, "pre-delete-deck")
         col.decks.remove([deck_id])

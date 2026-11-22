@@ -13,12 +13,12 @@ services:
     # Disable direct host port exposure so all traffic goes through Coolify's Traefik
     ports: !override []
     environment:
-      # Overrides the base file's 127.0.0.1 default: behind Coolify's Traefik
-      # the socket peer (request.client.host) is the proxy container on the
-      # platform network, and the service is only reachable through that
-      # proxy. To scope the trust instead, set FORWARDED_ALLOW_IPS in the
-      # Coolify environment editor to the proxy network CIDR (see .env.example).
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      - FORCE_SECURE_COOKIES=${FORCE_SECURE_COOKIES:-true}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-${ANKI_MCP_DOMAIN:+https://${ANKI_MCP_DOMAIN}}}
+      # Narrow forwarded-header trust away from all RFC 1918 space; set
+      # FORWARDED_ALLOW_IPS in Coolify to the Traefik proxy IP or bridge CIDR
+      # (inspect with `docker network inspect coolify`).
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
     labels:
       - "coolify.managed=true"
       - "traefik.enable=true"

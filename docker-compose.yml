@@ -13,6 +13,8 @@ services:
     environment:
       # Fail-closed: the service refuses to start without a real SESSION_SECRET.
       - SESSION_SECRET=${SESSION_SECRET}
+      # Optional dedicated at-rest key separating /data backups/tokens from SESSION_SECRET.
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:-}
       # First-boot bootstrap only: create the initial admin when the store is empty.
       - ADMIN_USERNAME=${ADMIN_USERNAME:-}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
@@ -22,6 +24,7 @@ services:
       - MAX_OPEN_COLLECTIONS=${MAX_OPEN_COLLECTIONS:-5}
       - MAX_CONCURRENT_SYNCS=${MAX_CONCURRENT_SYNCS:-2}
       - BACKUP_RETENTION=${BACKUP_RETENTION:-20}
+      - DELETED_ARCHIVE_RETENTION_DAYS=${DELETED_ARCHIVE_RETENTION_DAYS:-30}
       # Pre-tool AnkiWeb sync: full two-way sync before every MCP tool call
       # (pulls remote state AND pushes pending local changes).
       - SYNC_BEFORE_TOOLS=${SYNC_BEFORE_TOOLS:-true}
@@ -32,15 +35,23 @@ services:
       # is kept before it is reaped.
       - MCP_MAX_SESSIONS=${MCP_MAX_SESSIONS:-64}
       - MCP_SESSION_IDLE_TIMEOUT=${MCP_SESSION_IDLE_TIMEOUT:-1800}
+      - MCP_MAX_BODY_BYTES=${MCP_MAX_BODY_BYTES:-8388608}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       # Set true when serving HTTPS through a reverse proxy so session/flash
       # cookies carry the Secure attribute.
       - FORCE_SECURE_COOKIES=${FORCE_SECURE_COOKIES:-false}
-      # Comma-separated proxy IPs whose X-Forwarded-For may override the
-      # socket peer for request.client.host (login rate limiting). Set to the
-      # proxy/tunnel network, or "*" when the service is only reachable
-      # through the proxy.
+      # Comma-separated proxy IPs or CIDRs whose X-Forwarded-For may override
+      # the socket peer for request.client.host (rate limiting). Keep narrowed
+      # to loopback or your exact proxy/tunnel subnet.
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
     volumes:
       - mcp_data:/data
     ports:

@@ -98,15 +98,20 @@ def test_tool_policy_store_roundtrip_and_persistence(tmp_path):
         assert json.load(f) == {"disabled_tool_patterns": ["delete_*", "sync_collection"]}
 
 
-def test_tool_policy_store_rejects_invalid_and_tolerates_corruption(tmp_path):
+def test_tool_policy_store_rejects_invalid_and_fails_closed_on_corruption(tmp_path):
     path = str(tmp_path / "tool_policy.json")
     store = ToolPolicyStore(path)
     with pytest.raises(ValueError):
         store.set_patterns(["not a rule"])
     with open(path, "w") as f:
         f.write("{ not json")
-    tolerant = ToolPolicyStore(path)  # corrupt file: log + start empty
-    assert tolerant.get_patterns() == []
+    corrupt_store = ToolPolicyStore(path)  # corrupt file enters degraded deny-all mode (#35)
+    assert corrupt_store.is_corrupt() is True
+    assert corrupt_store.get_patterns() == []
+    # Repairing via set_patterns clears corrupt state.
+    corrupt_store.set_patterns(["delete_*"])
+    assert corrupt_store.is_corrupt() is False
+    assert corrupt_store.get_patterns() == ["delete_*"]
 
 
 @pytest.mark.asyncio

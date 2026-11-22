@@ -11,10 +11,12 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.types import ToolAnnotations
@@ -92,7 +94,7 @@ from .models import (
     UpdateNoteTypeInput,
 )
 from .oauth import OAuthStore, add_oauth_routes
-from .sync_manager import SyncManager
+from .sync_manager import EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS, SyncManager
 from .tools import cards as cards_tools
 from .tools import decks as deck_tools
 from .tools import media as media_tools
@@ -102,7 +104,7 @@ from .tools import stats as stats_tools
 from .tools import sync as sync_tools
 from .toollog import ToolUsageLogger
 from .toolpolicy import ToolPolicyStore, matching_rule, parse_pattern_text
-from .users import USERNAME_RE, User, UserStore
+from .users import MIN_PASSWORD_LENGTH, USERNAME_RE, User, UserStore
 from .webauth import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -232,9 +234,13 @@ def _tool_status_chip(tool_name: str, global_patterns: List[str], user_patterns:
 # Globals initialized in factory
 settings: Settings = get_settings()
 logger: logging.Logger = setup_logging(settings.log_level)
+_init_enc_secret = get_encryption_secret(settings)
 # Per-user account store: MCP tokens and AnkiWeb credentials.
 user_store: UserStore = UserStore(
-    settings.users_file, encryption_secret=get_encryption_secret(settings)
+    settings.users_file,
+    encryption_secret=_init_enc_secret or None,
+    bootstrap_credentials_path=os.path.join(settings.data_dir, "initial-admin-password.txt"),
+    require_encryption=bool(_init_enc_secret),
 )
 # Per-user collection registry (Task 3): opened lazily per user; construction does no I/O.
 collection_registry: CollectionRegistry = CollectionRegistry(
@@ -243,6 +249,8 @@ collection_registry: CollectionRegistry = CollectionRegistry(
     max_open_collections=settings.max_open_collections,
     max_concurrent_syncs=settings.max_concurrent_syncs,
     backup_retention=settings.backup_retention,
+    max_user_storage_bytes=settings.max_user_storage_mb * 1024 * 1024,
+    max_user_media_files=settings.max_user_media_files,
 )
 # Write-safety + explicit sync coordination on top of the registry.
 sync_manager: SyncManager = SyncManager(collection_registry, user_store, settings)
@@ -337,31 +345,37 @@ def _prelogin_key(session_secret: str) -> bytes:
     return hmac.new(session_secret.encode("utf-8"), PRELOGIN_KEY_DOMAIN, hashlib.sha256).digest()
 
 
-def _issue_prelogin(session_secret: str) -> str:
-    """Mint a ``nonce|HMAC(nonce)`` pre-login CSRF token (cookie + form field)."""
+def _issue_prelogin(session_secret: str, ttl_seconds: int = PRELOGIN_TTL_SECONDS) -> str:
+    """Mint a ``nonce|expiry|HMAC(nonce|expiry)`` pre-login CSRF token (#30)."""
     nonce = secrets.token_urlsafe(PRELOGIN_NONCE_BYTES)
-    mac = hmac.new(_prelogin_key(session_secret), nonce.encode("ascii"), hashlib.sha256).hexdigest()
-    return f"{nonce}|{mac}"
+    expiry = str(int(time.time()) + int(ttl_seconds))
+    payload = f"{nonce}|{expiry}"
+    mac = hmac.new(_prelogin_key(session_secret), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}|{mac}"
 
 
 def _verify_prelogin(session_secret: str, value: str) -> bool:
-    """Check a pre-login token's MAC; any malformed input verifies to False."""
+    """Check a pre-login token's MAC and embedded expiry; malformed/expired returns False."""
     if not session_secret or not isinstance(value, str):
         return False
-    nonce, sep, mac = value.partition("|")
-    if not sep or not nonce or not mac or len(nonce) > 256 or len(mac) != 64:
+    parts = value.split("|")
+    if len(parts) != 3:
+        return False
+    nonce, expiry_str, mac = parts
+    if not nonce or not expiry_str or not mac or len(nonce) > 256 or len(mac) != 64:
         return False
     try:
         expected = hmac.new(
-            _prelogin_key(session_secret), nonce.encode("ascii"), hashlib.sha256
+            _prelogin_key(session_secret),
+            f"{nonce}|{expiry_str}".encode("ascii"),
+            hashlib.sha256,
         ).hexdigest()
-        return hmac.compare_digest(
-            expected.encode("ascii"), mac.encode("ascii")
-        )
-    except (UnicodeEncodeError, TypeError):
-        # Attacker-controlled segments may be non-ASCII; that can never match
-        # our ASCII-only format, so fail closed without raising.
+        if not hmac.compare_digest(expected.encode("ascii"), mac.encode("ascii")):
+            return False
+        expiry = int(expiry_str)
+    except (UnicodeEncodeError, TypeError, ValueError):
         return False
+    return time.time() < expiry
 
 
 def _body_too_large(request: Request, max_bytes: int = MAX_FORM_BODY_BYTES) -> bool:
@@ -450,6 +464,7 @@ def _uvicorn_run_kwargs(settings: Settings) -> Dict[str, Any]:
         "host": settings.mcp_host,
         "port": settings.mcp_port,
         "log_level": settings.log_level.lower(),
+        "log_config": None,
         "access_log": False,
         "limit_concurrency": max(UVICORN_LIMIT_CONCURRENCY, 2 * settings.mcp_max_sessions),
         "proxy_headers": True,
@@ -965,7 +980,7 @@ def _portal_page(
   {token_state}
   <form method="post" action="/portal/regenerate-token"
         data-confirm-title="Regenerate MCP token"
-        data-confirm-message="Your previous static Bearer token and active sessions using it will stop working immediately. OAuth apps stay connected."
+        data-confirm-message="Your previous static Bearer token, active /mcp sessions, and connected OAuth apps will stop working immediately (OAuth apps will need to reconnect)."
         data-confirm-cta="Regenerate token">
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <button type="submit">Regenerate token</button>
@@ -1091,6 +1106,7 @@ def _admin_page(
     *,
     maintenance_mode: bool = False,
     active_sessions: int = 0,
+    policy_corrupt: bool = False,
 ) -> str:
     """Admin console: service status, create-user form, users table, and global tool rules."""
     global_patterns = global_patterns if global_patterns is not None else []
@@ -1121,7 +1137,7 @@ def _admin_page(
       <button type="submit" class="small">Set role</button>
     </form>""",
             "reset-password": f"""<form method="post" action="/admin/reset-password">{hidden.format(name=name)}
-      <input name="new_password" type="password" placeholder="new password" required aria-label="New password for {name}">
+      <input name="new_password" type="password" minlength="{MIN_PASSWORD_LENGTH}" placeholder="new password (min {MIN_PASSWORD_LENGTH})" required aria-label="New password for {name}">
       <button type="submit" class="small">Reset password</button>
     </form>""",
             "regenerate-token": f"""<form method="post" action="/admin/regenerate-token"
@@ -1155,8 +1171,16 @@ def _admin_page(
     )
     next_maint = "false" if maintenance_mode else "true"
     maint_cta = "Disable maintenance mode" if maintenance_mode else "Enable maintenance mode"
+    policy_banner = (
+        '<div class="flash error" role="alert"><strong>Global tool_policy.json is corrupt or unreadable</strong> '
+        "&mdash; failing closed (all MCP tools are currently denied). Review and click "
+        "<strong>Save global rules</strong> below to repair it.</div>"
+        if policy_corrupt
+        else ""
+    )
     body = f"""{_app_header(user, csrf_token)}
 {_flash_html(flash)}
+{policy_banner}
 <section>
   <h2>Service status &amp; maintenance</h2>
   <div class="stat-grid">
@@ -1177,7 +1201,7 @@ def _admin_page(
     <label for="new-username">Username</label>
     <input id="new-username" name="username" required pattern="[a-z0-9_-]{{1,32}}">
     <label for="new-password">Password</label>
-    <input id="new-password" name="password" type="password" required>
+    <input id="new-password" name="password" type="password" minlength="{MIN_PASSWORD_LENGTH}" required>
     <label for="new-role">Role</label>
     <select id="new-role" name="role"><option value="user">user</option><option value="admin">admin</option></select>
     <div class="btn-row"><button type="submit" class="primary">Create user</button></div>
@@ -1312,15 +1336,15 @@ def _tools_page(
 def _deleted_archive_dir(data_dir: str, username: str) -> str:
     """Collision-free archive destination ``<data_dir>/deleted/<name>-<unix_ts>[n]``.
 
-    Deletion never removes files: archived account data is MOVED here so it
-    stays recoverable (``deleted/`` is created as needed; a same-second
-    collision gets a numeric suffix). Raises ValueError for a non-path-safe
-    username and OSError when the directory cannot be created.
+    Deletion never removes files immediately: archived account data is MOVED
+    here so it stays recoverable, with owner-only permissions (0o700).
     """
     if not isinstance(username, str) or not USERNAME_RE.fullmatch(username):
         raise ValueError(f"Invalid username {username!r}")
     deleted_root = os.path.join(data_dir, "deleted")
-    os.makedirs(deleted_root, exist_ok=True)
+    os.makedirs(deleted_root, mode=0o700, exist_ok=True)
+    with suppress(OSError):
+        os.chmod(deleted_root, 0o700)
     base = f"{username}-{int(time.time())}"
     dest = os.path.join(deleted_root, base)
     suffix = 1
@@ -1328,6 +1352,38 @@ def _deleted_archive_dir(data_dir: str, username: str) -> str:
         dest = os.path.join(deleted_root, f"{base}-{suffix}")
         suffix += 1
     return dest
+
+
+def _purge_expired_deleted_archives(data_dir: str, retention_days: int) -> int:
+    """Purge ``<data_dir>/deleted/<archive>`` entries older than ``retention_days`` (#25)."""
+    if retention_days <= 0:
+        return 0
+    deleted_root = os.path.join(data_dir, "deleted")
+    if not os.path.isdir(deleted_root):
+        return 0
+    real_root = os.path.realpath(deleted_root)
+    cutoff = time.time() - retention_days * 86400
+    removed = 0
+    try:
+        entries = list(os.scandir(deleted_root))
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        candidate = os.path.realpath(entry.path)
+        if os.path.dirname(candidate) != real_root:
+            continue
+        try:
+            st = os.lstat(entry.path)
+            if st.st_mtime < cutoff and entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+                removed += 1
+        except OSError as exc:
+            logger.warning("Failed to purge expired archive %r: %s", entry.name, exc)
+    if removed:
+        logger.info("Purged %d expired deleted-user archive(s) older than %d day(s)", removed, retention_days)
+    return removed
 
 
 def _archive_user_data(data_dir: str, username: str) -> Optional[str]:
@@ -1381,34 +1437,11 @@ def _archive_ledger_dir(data_dir: str, username: str, archive_path: Optional[str
 
 
 MCP_SESSION_ID_HEADER = "mcp-session-id"
-MCP_DEFAULT_MAX_SESSIONS_PER_USER = 16
+MCP_DEFAULT_MAX_SESSIONS_PER_USER = 4
 
 
 class BoundedSessionManager:
-    """Per-user ownership and fairness for the /mcp session table (audit F-04).
-
-    The SDK's ``StreamableHTTPSessionManager`` owns the transports and the
-    global ``MCP_MAX_SESSIONS`` cap; this guard layers two things on top that
-    a shared multi-user deployment needs and the SDK cannot know, because our
-    per-user token auth never sets the OAuth ``scope["user"]`` the SDK would
-    bind sessions with:
-
-    * every session id is bound to the ``(username, token_hash)`` that created
-      it. A request presenting another user's session id is refused with 403
-      WITHOUT touching that session (no cross-user session theft); a request
-      from the same username whose token hash has since changed (rotated or
-      reset) has the stale session closed underneath it and is answered 401,
-      so the client re-initializes under its current token.
-    * a per-user cap (``MCP_MAX_SESSIONS_PER_USER``, default 16, clamped to
-      ``1..max_sessions``): a user opening one session too many first has
-      their OWN oldest session evicted, so one account can neither pin more
-      than its share of the pool nor lock other users out via the global 503.
-
-    AuthMiddleware delegates every authenticated ``{mcp_path}`` request here
-    (:meth:`handle_request`); the portal/admin handlers call
-    :meth:`drop_user_sessions` when an account's credential changes or the
-    account is deleted, so no transport outlives the token that created it.
-    """
+    """Per-user ownership and fairness for the /mcp session table (audit F-04)."""
 
     def __init__(
         self,
@@ -1430,9 +1463,19 @@ class BoundedSessionManager:
         # Monotonic time of each session's last request through this guard:
         # the eviction victim is the caller's own least-recently-used session.
         self._last_seen: Dict[str, float] = {}
-        # Serializes per-user admission (count + evict + bind) so two concurrent
-        # opens by one account cannot both pass the cap check.
-        self._admission_lock = asyncio.Lock()
+        # Per-user admission locks (#4): one slow user cannot head-of-line block
+        # session initialization for other users.
+        self._user_locks_guard = asyncio.Lock()
+        self._user_locks: Dict[str, asyncio.Lock] = {}
+
+    async def _lock_for_user(self, username: Optional[str]) -> asyncio.Lock:
+        key = username or ""
+        async with self._user_locks_guard:
+            lock = self._user_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._user_locks[key] = lock
+            return lock
 
     async def handle_asgi(self, scope, receive, send, next_app) -> None:
         """Pure-ASGI ownership gate + per-user fairness without buffering SSE streams."""
@@ -1444,9 +1487,15 @@ class BoundedSessionManager:
         method = (scope.get("method") or "GET").upper()
 
         if session_id is not None:
+            if not session_id.strip():
+                refusal = JSONResponse(
+                    {"error": "Invalid empty mcp-session-id header"}, status_code=400
+                )
+                await refusal(scope, receive, send)
+                return
             self._reap_expired()
             if session_id in self._sdk._server_instances:
-                refusal = await self._enforce_owner(session_id, username)
+                refusal = await self._enforce_owner(session_id, username, auth_binding)
                 if refusal is not None:
                     await refusal(scope, receive, send)
                     return
@@ -1458,12 +1507,10 @@ class BoundedSessionManager:
             await next_app(scope, receive, send)
             return
 
-        # POST without mcp-session-id: hold _admission_lock through eviction AND
-        # until http.response.start delivers the newly minted mcp-session-id so
-        # concurrent opens cannot race past max_per_user, without holding the
-        # lock across long-lived streaming bodies.
+        # POST without mcp-session-id: serialize admission per username only.
+        user_lock = await self._lock_for_user(username)
         locked = False
-        await self._admission_lock.acquire()
+        await user_lock.acquire()
         locked = True
         try:
             await self._make_room_for_locked(username)
@@ -1474,16 +1521,18 @@ class BoundedSessionManager:
                     resp_headers = MutableHeaders(raw=message.get("headers", []))
                     new_sid = resp_headers.get(MCP_SESSION_ID_HEADER)
                     if new_sid:
-                        self._bind_session_id(new_sid, username, auth_binding)
+                        bound = self._bind_session_id(new_sid, username, auth_binding)
+                        if not bound:
+                            await self._close_session(new_sid)
                     if locked:
                         locked = False
-                        self._admission_lock.release()
+                        user_lock.release()
                 await send(message)
 
             await next_app(scope, receive, send_and_bind)
         finally:
             if locked:
-                self._admission_lock.release()
+                user_lock.release()
 
     async def handle_request(self, request: Request, call_next) -> Response:
         """Ownership gate + per-user fairness for one authenticated /mcp request."""
@@ -1492,28 +1541,58 @@ class BoundedSessionManager:
         session_id = request.headers.get(MCP_SESSION_ID_HEADER)
 
         if session_id is not None:
+            if not session_id.strip():
+                return JSONResponse(
+                    {"error": "Invalid empty mcp-session-id header"}, status_code=400
+                )
             self._reap_expired()
             if session_id in self._sdk._server_instances:
-                refusal = await self._enforce_owner(session_id, username)
+                refusal = await self._enforce_owner(session_id, username, auth_binding)
                 if refusal is not None:
                     return refusal
                 self._last_seen[session_id] = time.monotonic()
             return await call_next(request)
         if request.method == "POST":
-            async with self._admission_lock:
+            user_lock = await self._lock_for_user(username)
+            async with user_lock:
                 await self._make_room_for_locked(username)
                 response = await call_next(request)
-                self._bind_created_session(response, username, auth_binding)
+                await self._bind_created_session_async(response, username, auth_binding)
                 return response
         return await call_next(request)
 
-    async def _enforce_owner(self, session_id: str, username: Optional[str]) -> Optional[Response]:
-        """Refuse (and for same-user token changes, close) a foreign/stale session."""
+    async def _enforce_owner(
+        self, session_id: str, username: Optional[str], auth_binding: str = ""
+    ) -> Optional[Response]:
+        """Refuse (and for unbound/stale sessions, close) a foreign/stale session."""
         owner = self._session_owners.get(session_id)
         if owner is None:
-            return None  # Unbound session (created before this guard): pass through.
+            # Fail closed (#2): never let an untracked live SDK session through.
+            await self._close_session(session_id)
+            logger.warning(
+                "Closed unbound /mcp session %.16s requested by %r", session_id, username
+            )
+            return JSONResponse(
+                {"error": "Unbound or expired MCP session; initialize a new session"},
+                status_code=401,
+            )
         owner_name, owner_token_hash = owner
         if username == owner_name:
+            if auth_binding and not hmac.compare_digest(
+                owner_token_hash.encode("utf-8"), auth_binding.encode("utf-8")
+            ):
+                await self._close_session(session_id)
+                logger.warning(
+                    "Closed /mcp session %.16s of %r: credential binding mismatch",
+                    session_id,
+                    username,
+                )
+                return JSONResponse(
+                    {
+                        "error": "Session credential mismatch; re-authenticate and initialize a new session"
+                    },
+                    status_code=401,
+                )
             current = self._users.get_user(username)
             if current is not None:
                 if owner_token_hash.startswith("oauth:"):
@@ -1546,7 +1625,7 @@ class BoundedSessionManager:
         return JSONResponse({"error": "Session belongs to another user"}, status_code=403)
 
     async def _make_room_for_locked(self, username: Optional[str]) -> None:
-        """Caller holds ``_admission_lock``. At the user's cap, evict LRU session."""
+        """Caller holds the user's admission lock. At cap, evict LRU session."""
         if not username:
             return
         self._reap_expired()
@@ -1564,19 +1643,27 @@ class BoundedSessionManager:
 
     async def _make_room_for(self, username: Optional[str]) -> None:
         """At the user's cap, evict their own least-recently-used session."""
-        async with self._admission_lock:
+        user_lock = await self._lock_for_user(username)
+        async with user_lock:
             await self._make_room_for_locked(username)
 
     def _bind_session_id(
         self, new_session_id: str, username: Optional[str], auth_binding: str = ""
-    ) -> None:
-        if not username or not new_session_id:
-            return
-        user = self._users.get_user(username)
-        if user is None:
-            return
+    ) -> bool:
+        if not new_session_id:
+            return False
+        user = self._users.get_user(username) if username else None
+        if not username or user is None:
+            self._session_owners.pop(new_session_id, None)
+            self._last_seen.pop(new_session_id, None)
+            transport = self._sdk._server_instances.pop(new_session_id, None)
+            if transport is not None and not transport.is_terminated:
+                with suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(transport.terminate())
+            return False
         self._session_owners[new_session_id] = (username, auth_binding or user.token_hash)
         self._last_seen[new_session_id] = time.monotonic()
+        return True
 
     def _bind_created_session(
         self, response: Response, username: Optional[str], auth_binding: str = ""
@@ -1585,6 +1672,13 @@ class BoundedSessionManager:
         new_session_id = response.headers.get(MCP_SESSION_ID_HEADER)
         if new_session_id:
             self._bind_session_id(new_session_id, username, auth_binding)
+
+    async def _bind_created_session_async(
+        self, response: Response, username: Optional[str], auth_binding: str = ""
+    ) -> None:
+        new_session_id = response.headers.get(MCP_SESSION_ID_HEADER)
+        if new_session_id and not self._bind_session_id(new_session_id, username, auth_binding):
+            await self._close_session(new_session_id)
 
     def active_session_count(self) -> int:
         self._reap_expired()
@@ -1610,11 +1704,15 @@ class BoundedSessionManager:
 
     async def drop_user_sessions(self, username: str) -> int:
         """Close and remove every /mcp session owned by ``username``."""
-        async with self._admission_lock:
+        user_lock = await self._lock_for_user(username)
+        async with user_lock:
             self._reap_expired()
             owned = self._owned_sessions(username)
             for sid in owned:
                 await self._close_session(sid)
+        async with self._user_locks_guard:
+            if self._user_locks.get(username) is user_lock and not user_lock.locked():
+                self._user_locks.pop(username, None)
         if owned:
             logger.info("Dropped %d /mcp session(s) of %r", len(owned), username)
         return len(owned)
@@ -1632,7 +1730,7 @@ class SecurityHeadersMiddleware:
             "content-security-policy",
             "default-src 'self'; script-src 'self'; style-src 'self'; "
             "img-src 'self' data:; object-src 'none'; base-uri 'self'; "
-            "frame-ancestors 'none'; form-action 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*",
+            "frame-ancestors 'none'; form-action 'self'",
         ),
     )
 
@@ -1644,7 +1742,7 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
-        use_hsts = secure_cookies_enabled()
+        use_hsts = secure_cookies_enabled() or scope.get("scheme") == "https"
 
         async def send_with_security_headers(message):
             if message["type"] == "http.response.start":
@@ -1665,8 +1763,14 @@ def create_app(custom_settings: Optional[Settings] = None):
     if custom_settings:
         settings = custom_settings
         logger = setup_logging(settings.log_level)
+        enc_secret = get_encryption_secret(settings)
         user_store = UserStore(
-            settings.users_file, encryption_secret=get_encryption_secret(settings)
+            settings.users_file,
+            encryption_secret=enc_secret or None,
+            bootstrap_credentials_path=os.path.join(
+                settings.data_dir, "initial-admin-password.txt"
+            ),
+            require_encryption=bool(enc_secret),
         )
         collection_registry = CollectionRegistry(
             data_dir=settings.data_dir,
@@ -1674,6 +1778,8 @@ def create_app(custom_settings: Optional[Settings] = None):
             max_open_collections=settings.max_open_collections,
             max_concurrent_syncs=settings.max_concurrent_syncs,
             backup_retention=settings.backup_retention,
+            max_user_storage_bytes=settings.max_user_storage_mb * 1024 * 1024,
+            max_user_media_files=settings.max_user_media_files,
         )
         sync_manager = SyncManager(collection_registry, user_store, settings)
     # Audit F-14: the login rate limiter is THIS app's instance. login_submit
@@ -1726,10 +1832,11 @@ def create_app(custom_settings: Optional[Settings] = None):
     def _disabled_by(tool_name: str, username: str) -> Optional[Tuple[str, str]]:
         """(layer, rule) of the first matching deny rule, or None.
 
-        Global rules are checked first on purpose: the refusal text should
-        name the layer the caller cannot remove, and a user-side duplicate
-        would otherwise mask the admin's rule.
+        Global rules are checked first (failing closed if ``tool_policy.json``
+        is corrupt or unreadable, #35).
         """
+        if tool_policy_store.is_corrupt():
+            return "global rule", "<corrupt tool_policy.json — all tools denied until repaired in /admin>"
         rule = matching_rule(tool_name, tool_policy_store.get_patterns())
         if rule is not None:
             return "global rule", rule
@@ -1771,16 +1878,9 @@ def create_app(custom_settings: Optional[Settings] = None):
                 }
             started = time.monotonic()
             try:
-                if tool_name != "sync_collection":
-                    # Two-way sync with AnkiWeb BEFORE the tool runs: pulls
-                    # remote state AND pushes pending local changes. Fail-open
-                    # no-op without credentials, in maintenance mode, inside
-                    # the TTL window, on a busy sync slot, or on failure
-                    # (details in SyncManager.sync_before_tool). sync_collection
-                    # itself is excluded — it performs the full sync anyway —
-                    # and an account denied sync_collection by a tool rule gets
-                    # no automatic sync either: the rule doubles as the
-                    # per-tool opt-out from automatic AnkiWeb egress.
+                if tool_name not in ("sync_collection", "get_sync_status"):
+                    # Two-way sync with AnkiWeb BEFORE the tool runs (#11 skips
+                    # get_sync_status as well so inspecting status performs no I/O).
                     if _disabled_by("sync_collection", username) is None:
                         await tool_sync_manager.sync_before_tool(username)
                     else:
@@ -1798,7 +1898,7 @@ def create_app(custom_settings: Optional[Settings] = None):
                     tool_name,
                     ok=False,
                     duration_ms=int((time.monotonic() - started) * 1000),
-                    error=f"unhandled {type(e).__name__}: {e}",
+                    error=f"unhandled {type(e).__name__}: {redact_string(str(e))}",
                 )
                 raise
             failed = isinstance(result, dict) and result.get("success") is False
@@ -2452,17 +2552,15 @@ def create_app(custom_settings: Optional[Settings] = None):
 
     # 29. find_and_replace
     @mcp.tool(
-        description="Find and replace text across the fields of many notes at once, selected by "
+        description="Find and replace text across the fields of up to 2000 notes at once, selected by "
         "note IDs or an Anki query (selections may span note types). search is plain text or, with "
-        "regex=true, a regular expression whose capture groups the replacement can reference as "
+        "regex=true, a regular expression (max 500 chars) whose capture groups the replacement can reference as "
         "$1, $2, ... (Rust regex syntax); match_case makes matching case-sensitive. field_name "
-        "restricts the replace to that one field (omit it for all fields) — the name is NOT "
-        "checked for existence because a selection-wide check is impossible and an unknown name "
-        "simply matches nothing. Pass dry_run=true to preview affected notes/fields without modifying "
-        "the collection, and optional idempotency_key to deduplicate retries. Like update_note_fields "
-        "this is a plain content edit: no confirm gate and no snapshot."
+        "restricts the replace to that one field (omit it for all fields). Pass dry_run=true to preview "
+        "affected notes/fields without modifying the collection; live replacement requires confirm=true "
+        "(a pre-find-and-replace snapshot is taken first) and accepts optional idempotency_key."
         + LOCAL_UNTIL_SYNCED_SUFFIX,
-        annotations=_NON_DESTRUCTIVE_WRITE_HINT,
+        annotations=_DESTRUCTIVE_HINT,
     )
     @_tool_guard
     async def find_and_replace(
@@ -2474,6 +2572,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         field_name: Optional[str] = None,
         match_case: bool = False,
         dry_run: bool = False,
+        confirm: bool = False,
         idempotency_key: Optional[str] = None,
         ctx: Context = None,
     ) -> Dict[str, Any]:
@@ -2484,13 +2583,13 @@ def create_app(custom_settings: Optional[Settings] = None):
             parsed = FindAndReplaceInput(
                 search=search, replacement=replacement, note_ids=note_ids, query=query,
                 regex=regex, field_name=field_name, match_case=match_case,
-                dry_run=dry_run, idempotency_key=idempotency_key,
+                dry_run=dry_run, confirm=confirm, idempotency_key=idempotency_key,
             )
             res = await note_tools.find_and_replace(
                 tool_sync_manager, tool_registry, username,
                 parsed.search, parsed.replacement, parsed.note_ids, parsed.query,
                 parsed.regex, parsed.field_name, parsed.match_case,
-                parsed.dry_run, parsed.idempotency_key,
+                parsed.dry_run, parsed.confirm, parsed.idempotency_key,
             )
             return res.model_dump()
         except Exception as e:
@@ -2880,6 +2979,12 @@ def create_app(custom_settings: Optional[Settings] = None):
         if username is None:
             return _unauthorized_tool_response()
         try:
+            if not isinstance(updates, dict):
+                raise ValueError("updates must be an object.")
+            if "deck_id" in updates:
+                raise ValueError(
+                    f"updates must not contain 'deck_id'. Valid keys: {list(DECK_CONFIG_UPDATE_KEYS)}."
+                )
             parsed = UpdateDeckConfigInput(deck_id=deck_id, **updates)
             res = await deck_tools.update_deck_config(
                 tool_sync_manager, tool_registry, username, parsed.deck_id, parsed
@@ -3082,16 +3187,52 @@ def create_app(custom_settings: Optional[Settings] = None):
         if username is None:
             raise ValueError("Unauthorized")
         section_norm = section.strip().lower()
-        if section_norm == "decks":
-            payload = await deck_tools.list_decks(tool_registry, username)
-        elif section_norm == "note-types":
-            payload = await note_tools.list_note_types(tool_registry, username)
-        elif section_norm == "tags":
-            payload = await note_tools.list_tags(tool_registry, username)
-        else:
+        section_tool_map = {
+            "decks": ("list_decks", deck_tools.list_decks),
+            "note-types": ("list_note_types", note_tools.list_note_types),
+            "tags": ("list_tags", note_tools.list_tags),
+        }
+        entry = section_tool_map.get(section_norm)
+        if entry is None:
             raise ValueError(
                 f"Unknown collection section {section!r}; expected 'decks', 'note-types', or 'tags'."
             )
+        mapped_tool, reader_fn = entry
+        blocked = _disabled_by(mapped_tool, username)
+        if blocked is not None:
+            layer, rule = blocked
+            await tool_usage_log.record(
+                username,
+                mapped_tool,
+                ok=False,
+                duration_ms=0,
+                error=f"refused resource {section_norm!r}: disabled by {layer} {rule!r}",
+            )
+            raise ValueError(
+                f"Collection section '{section_norm}' is disabled because tool '{mapped_tool}' "
+                f"matched {layer} '{rule}'."
+            )
+        started = time.monotonic()
+        try:
+            if _disabled_by("sync_collection", username) is None:
+                await tool_sync_manager.sync_before_tool(username)
+            payload = await reader_fn(tool_registry, username)
+        except Exception as exc:
+            await tool_usage_log.record(
+                username,
+                mapped_tool,
+                ok=False,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                error=redact_string(str(exc)),
+            )
+            raise
+        await tool_usage_log.record(
+            username,
+            mapped_tool,
+            ok=True,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            error=None,
+        )
         return json.dumps(payload, indent=2)
 
     @mcp.prompt(
@@ -3123,18 +3264,40 @@ def create_app(custom_settings: Optional[Settings] = None):
     # Create Starlette app for streamable HTTP with reverse-proxy support
     from mcp.server.transport_security import TransportSecuritySettings
 
-    # Session-table posture owned in app code (audit fix): stateful mode is
-    # explicit, and the per-process session cardinality + idle reaping come
-    # from operator-tunable settings instead of the SDK wheel's defaults
-    # (10,000 sessions / 1800s idle) — on this shared multi-user surface the
-    # defaults would let any one token holder lock every other user out of
-    # /mcp at trivial cost.
+    def _build_transport_security() -> TransportSecuritySettings:
+        allowed_hosts: List[str] = []
+        allowed_origins: List[str] = []
+        pub_url = settings.public_base_url.strip() or os.environ.get("PUBLIC_BASE_URL", "").strip()
+        if pub_url:
+            parsed_pub = urlparse(pub_url)
+            if parsed_pub.netloc:
+                allowed_hosts.append(parsed_pub.netloc)
+                if parsed_pub.hostname and parsed_pub.port is None:
+                    allowed_hosts.append(f"{parsed_pub.hostname}:*")
+            if parsed_pub.scheme and parsed_pub.netloc:
+                allowed_origins.append(f"{parsed_pub.scheme}://{parsed_pub.netloc}")
+        if settings.allowed_hosts:
+            for item in settings.allowed_hosts.split(","):
+                host_entry = item.strip()
+                if host_entry and host_entry not in allowed_hosts:
+                    allowed_hosts.append(host_entry)
+                    if ":" not in host_entry and not host_entry.endswith("]"):
+                        allowed_hosts.append(f"{host_entry}:*")
+        if allowed_hosts or allowed_origins:
+            return TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=allowed_hosts,
+                allowed_origins=allowed_origins,
+            )
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
     app = mcp.streamable_http_app(
         streamable_http_path=settings.mcp_path,
         stateless_http=False,
         max_sessions=settings.mcp_max_sessions,
         session_idle_timeout=settings.mcp_session_idle_timeout,
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        max_request_body_size=settings.mcp_max_body_bytes,
+        transport_security=_build_transport_security(),
     )
 
     # OAuth 2.1 store (claude.ai custom connectors): constructed once per app
@@ -3184,6 +3347,21 @@ def create_app(custom_settings: Optional[Settings] = None):
         if not os.access(health_data_dir, os.W_OK):
             logger.warning("Health probe: data dir %r is missing or not writable", health_data_dir)
             problems.append("data directory not writable")
+        elif app_settings.health_min_free_mb > 0:
+            try:
+                free_bytes = shutil.disk_usage(health_data_dir).free
+                min_free_bytes = app_settings.health_min_free_mb * 1024 * 1024
+                if free_bytes < min_free_bytes:
+                    logger.warning(
+                        "Health probe: low free space on %r (%d bytes < %d)",
+                        health_data_dir,
+                        free_bytes,
+                        min_free_bytes,
+                    )
+                    problems.append("low disk space")
+            except OSError as e:
+                logger.warning("Health probe: disk usage check failed for %r: %s", health_data_dir, e)
+                problems.append("disk usage unavailable")
         if problems:
             payload["status"] = "degraded"
             return JSONResponse(payload, status_code=503)
@@ -3257,23 +3435,92 @@ def create_app(custom_settings: Optional[Settings] = None):
             return None, HTMLResponse(_forbidden_page(), status_code=403)
         return user, None
 
+    _token_flash_store: Dict[str, Tuple[str, str, float]] = {}
+    _MAX_TOKEN_FLASH_ENTRIES = 256
+
+    def _is_secure_request(request: Optional[Request]) -> bool:
+        return secure_cookies_enabled() or (
+            request is not None and request.url.scheme == "https"
+        )
+
+    def _binding_hash(session_value: str) -> str:
+        return hashlib.sha256((session_value or "").encode("utf-8")).hexdigest()
+
     def _peek_flash(request: Request) -> Optional[Tuple[str, str]]:
-        raw = request.cookies.get(FLASH_COOKIE_NAME)
-        return verify_flash(app_settings.session_secret, raw) if raw else None
+        binding = request.cookies.get(SESSION_COOKIE_NAME, "")
+        candidates: List[str] = []
+        raw_header = request.headers.get("cookie") or ""
+        for part in raw_header.split(";"):
+            name, sep, val = part.strip().partition("=")
+            if sep and name.strip() == FLASH_COOKIE_NAME and val.strip():
+                candidates.append(val.strip().strip('"'))
+        if not candidates:
+            single = request.cookies.get(FLASH_COOKIE_NAME)
+            if single:
+                candidates.append(single)
+        for raw in candidates:
+            parsed = verify_flash(app_settings.session_secret, raw, binding=binding)
+            if parsed is None:
+                continue
+            kind, msg = parsed
+            if kind == "token" and msg.startswith("ot:"):
+                entry = _token_flash_store.pop(msg, None)
+                if entry is None:
+                    continue
+                expected_hash, secret_message, expires_at = entry
+                if time.time() >= expires_at or not hmac.compare_digest(
+                    expected_hash, _binding_hash(binding)
+                ):
+                    continue
+                return "token", secret_message
+            return kind, msg
+        return None
 
-    def _clear_flash(response: Response) -> None:
-        response.delete_cookie(FLASH_COOKIE_NAME, path="/", secure=secure_cookies_enabled())
+    def _clear_flash(response: Response, request: Optional[Request] = None) -> None:
+        cookie_path = (request.url.path or "/") if request is not None else "/"
+        response.delete_cookie(
+            FLASH_COOKIE_NAME, path=cookie_path, secure=_is_secure_request(request)
+        )
 
-    def _redirect_with_flash(url: str, message: str, kind: str = "info") -> RedirectResponse:
+    def _redirect_with_flash(
+        url: str,
+        message: str,
+        kind: str = "info",
+        *,
+        request: Optional[Request] = None,
+        session_binding: Optional[str] = None,
+    ) -> RedirectResponse:
+        binding = (
+            session_binding
+            if session_binding is not None
+            else (request.cookies.get(SESSION_COOKIE_NAME, "") if request is not None else "")
+        )
+        cookie_message = message
+        if kind == "token":
+            now = time.time()
+            for expired_key in [
+                k for k, v in _token_flash_store.items() if v[2] <= now
+            ]:
+                _token_flash_store.pop(expired_key, None)
+            while len(_token_flash_store) >= _MAX_TOKEN_FLASH_ENTRIES:
+                _token_flash_store.pop(next(iter(_token_flash_store)), None)
+            ref = "ot:" + secrets.token_urlsafe(16)
+            _token_flash_store[ref] = (
+                _binding_hash(binding),
+                message,
+                now + FLASH_TTL_SECONDS,
+            )
+            cookie_message = ref
+        cookie_path = url.split("?")[0] or "/"
         response = RedirectResponse(url, status_code=303)
         response.set_cookie(
             FLASH_COOKIE_NAME,
-            issue_flash(app_settings.session_secret, message, kind),
+            issue_flash(app_settings.session_secret, cookie_message, kind, binding=binding),
             max_age=FLASH_TTL_SECONDS,
-            path="/",
+            path=cookie_path,
             httponly=True,
             samesite="strict",
-            secure=secure_cookies_enabled(),
+            secure=_is_secure_request(request),
         )
         return response
 
@@ -3281,18 +3528,13 @@ def create_app(custom_settings: Optional[Settings] = None):
         return HTMLResponse(_message_page(message, back_href, back_label), status_code=400)
 
     def _login_form_response(
-        error: Optional[str] = None, status_code: int = 200, next_path: Optional[str] = None
+        error: Optional[str] = None,
+        status_code: int = 200,
+        next_path: Optional[str] = None,
+        *,
+        request: Optional[Request] = None,
     ) -> HTMLResponse:
-        """Render the login form together with a FRESH prelogin CSRF pair.
-
-        The nonce|MAC value goes into the hidden form field and into the
-        anki_prelogin cookie (HttpOnly, SameSite=strict, path=/login) — the
-        browser must echo both back on POST. Re-issued on every render,
-        including the 401 re-render, so a mistyped password does not strand
-        the user with a stale pair. ``next_path`` (already validated by
-        _safe_next) rides along as a hidden field so the OAuth consent flow
-        survives a failed first attempt.
-        """
+        """Render the login form together with a FRESH prelogin CSRF pair."""
         token = _issue_prelogin(app_settings.session_secret)
         response = HTMLResponse(_login_page(error, token, next_path), status_code=status_code)
         response.set_cookie(
@@ -3302,7 +3544,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             path="/login",
             httponly=True,
             samesite="strict",
-            secure=secure_cookies_enabled(),
+            secure=_is_secure_request(request),
         )
         return response
 
@@ -3310,26 +3552,20 @@ def create_app(custom_settings: Optional[Settings] = None):
         nxt = _safe_next(request.query_params.get("next"))
         if get_session_user(request) is not None:
             return RedirectResponse(nxt or "/", status_code=303)
-        return _login_form_response(next_path=nxt)
+        return _login_form_response(next_path=nxt, request=request)
 
     async def login_submit(request: Request) -> Response:
-        # Body cap BEFORE the form parse on this unauthenticated route: the
-        # limit is enforced on the streamed bytes (a declared Content-Length
-        # is only a claim) and multipart file parts are banned outright
-        # (audit F-05).
+        # Body cap BEFORE the form parse on this unauthenticated route.
         form, too_large = await _read_bounded_form(request)
         if too_large is not None:
             return too_large
         nxt = _safe_next(form.get("next"))
-        # Login CSRF first — ahead of the rate limiter and any password work:
-        # a cross-site forged POST can neither read the prelogin cookie (Same-
-        # Site=strict + HttpOnly) nor know the form field value, so it is
-        # refused here without consuming lockout budget or scrypt effort.
         cookie_token = request.cookies.get(PRELOGIN_COOKIE_NAME, "")
         form_token = str(form.get(PRELOGIN_FIELD_NAME, ""))
         if (
             not form_token
-            or form_token != cookie_token
+            or not cookie_token
+            or not hmac.compare_digest(form_token.encode("utf-8"), cookie_token.encode("utf-8"))
             or not _verify_prelogin(app_settings.session_secret, form_token)
         ):
             return HTMLResponse(
@@ -3338,9 +3574,6 @@ def create_app(custom_settings: Optional[Settings] = None):
         username = str(form.get("username", ""))
         password = str(form.get("password", ""))
         ip = request.client.host if request.client else ""
-        # Brute-force gate second: a locked key is rejected before any password
-        # work happens, and the page reveals nothing about the account. Goes
-        # through THIS app's limiter (audit F-14), never the module alias.
         if not app_rate_limiter.check(username, ip):
             logger.warning("Login rate-limited for %r from %s", username, ip)
             return HTMLResponse(
@@ -3349,12 +3582,16 @@ def create_app(custom_settings: Optional[Settings] = None):
             )
         valid = False
         if username:
-            # scrypt is CPU-bound; keep it off the event loop, and cap how
-            # much unauthenticated crypto work the shared process hosts:
-            # unauthenticated callers get at most a few concurrent burns
-            # regardless of uvicorn's overall concurrency ceiling.
-            async with login_verify_capacity:
-                valid = await run_in_threadpool(store.verify_password, username, password)
+            timed_out = True
+            with anyio.move_on_after(10.0):
+                async with login_verify_capacity:
+                    timed_out = False
+                    valid = await run_in_threadpool(store.verify_password, username, password)
+            if timed_out:
+                return HTMLResponse(
+                    _message_page("Server is busy; please try again shortly."),
+                    status_code=503,
+                )
         if valid:
             app_rate_limiter.record_success(username, ip)
             response = RedirectResponse(nxt or "/", status_code=303)
@@ -3364,24 +3601,17 @@ def create_app(custom_settings: Optional[Settings] = None):
                 max_age=SESSION_TTL_SECONDS,
                 path="/",
                 httponly=True,
-                # Lax (not strict): the OAuth authorize flow arrives as a
-                # cross-site TOP-LEVEL GET from the connector's host (e.g.
-                # claude.ai), and strict would withhold the session cookie
-                # there — every connector link would force a fresh login. Lax
-                # still withholds the cookie on cross-site POSTs, and every
-                # state-changing form carries a session-bound CSRF token, so
-                # the CSRF posture is unchanged.
                 samesite="lax",
-                secure=secure_cookies_enabled(),
+                secure=_is_secure_request(request),
+            )
+            response.delete_cookie(
+                PRELOGIN_COOKIE_NAME, path="/login", secure=_is_secure_request(request)
             )
             logger.info("Web session issued for %r from %s", username, ip)
             return response
         app_rate_limiter.record_failure(username, ip)
-        # Generic message: identical for unknown usernames and wrong passwords.
-        # The retry form ships with a fresh prelogin pair (and the pending
-        # next-path, so an OAuth flow survives a mistyped password).
         return _login_form_response(
-            "Invalid username or password.", status_code=401, next_path=nxt
+            "Invalid username or password.", status_code=401, next_path=nxt, request=request
         )
 
     async def index_page(request: Request) -> Response:
@@ -3408,7 +3638,12 @@ def create_app(custom_settings: Optional[Settings] = None):
             logger.exception("Backup listing failed for %r", user.username)
         grants: Optional[List[Dict[str, Any]]] = None
         try:
-            grants = await run_in_threadpool(oauth_store.list_user_grants, user.username)
+            min_grant_created = max(
+                float(user.created_at or 0.0), float(user.tokens_invalid_before or 0.0)
+            )
+            grants = await run_in_threadpool(
+                oauth_store.list_user_grants, user.username, min_created_at=min_grant_created
+            )
         except Exception:
             logger.exception("OAuth grant listing failed for %r", user.username)
         # Audit F-13: the portal renders the flash cookie and CSRF-bound forms;
@@ -3428,7 +3663,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             headers={"Cache-Control": "no-store"},
         )
         if request.cookies.get(FLASH_COOKIE_NAME):
-            _clear_flash(response)  # consumed: render at most once
+            _clear_flash(response, request)  # consumed: render at most once
         return response
 
     async def static_css(request: Request) -> Response:
@@ -3468,14 +3703,11 @@ def create_app(custom_settings: Optional[Settings] = None):
         # browser — fail get_session_user immediately. Disk write goes to the
         # threadpool like every other UserStore mutation here.
         await run_in_threadpool(store.bump_sessions_invalid_before, user.username)
-        # Mirror the set-cookie Secure flag so the deletion cookie matches in
-        # FORCE_SECURE_COOKIES deployments too.
-        response.delete_cookie(SESSION_COOKIE_NAME, path="/", secure=secure_cookies_enabled())
-        # Audit F-13: the flash and pre-login cookies are session-scoped too —
-        # a stale flash must not render after logout, and a pre-login CSRF pair
-        # must not outlive the session it was issued alongside.
-        response.delete_cookie(FLASH_COOKIE_NAME, path="/", secure=secure_cookies_enabled())
-        response.delete_cookie(PRELOGIN_COOKIE_NAME, path="/login", secure=secure_cookies_enabled())
+        is_sec = _is_secure_request(request)
+        response.delete_cookie(SESSION_COOKIE_NAME, path="/", secure=is_sec)
+        for flash_path in ("/", "/admin", "/portal/tools"):
+            response.delete_cookie(FLASH_COOKIE_NAME, path=flash_path, secure=is_sec)
+        response.delete_cookie(PRELOGIN_COOKIE_NAME, path="/login", secure=is_sec)
         logger.info("Web session ended for %r", user.username)
         return response
 
@@ -3496,12 +3728,12 @@ def create_app(custom_settings: Optional[Settings] = None):
         except ValueError as e:
             # Account deleted mid-request; mirror the admin handlers' 400.
             return _bad_request(f"Could not regenerate token: {e}", back_href="/", back_label="Back to portal")
-        # Audit F-04: /mcp transports created under the old token must not
-        # outlive it — close them so the client re-initializes on the new one.
+        # Drop OAuth grants/codes & /mcp transports created under the old token (#15).
+        await run_in_threadpool(oauth_store.drop_user, user.username)
         await session_guard.drop_user_sessions(user.username)
         logger.info("Portal token regeneration for %r", user.username)
-        # One-time reveal via the flash cookie; only the sha256 ever authenticates.
-        return _redirect_with_flash("/", raw_token, kind="token")
+        # One-time reveal via server store + encrypted bound flash cookie.
+        return _redirect_with_flash("/", raw_token, kind="token", request=request)
 
     async def portal_set_credentials(request: Request) -> Response:
         user, err = _require_session(request)
@@ -3517,20 +3749,13 @@ def create_app(custom_settings: Optional[Settings] = None):
         password = str(form.get("password", ""))
         if not email or not password:
             return _redirect_with_flash(
-                "/", "Both AnkiWeb email and password are required.", kind="error"
+                "/", "Both AnkiWeb email and password are required.", kind="error", request=request
             )
         await run_in_threadpool(store.set_ankiweb_credentials, user.username, email, password)
-        # Audit F-08: the pre-tool TTL stamp described the last sync under the
-        # OLD credentials — drop it so the next tool call re-syncs instead of
-        # skipping on stale agreement with a different AnkiWeb account.
         tool_sync_manager.invalidate_pretool_ttl(user.username)
-        # The spec's portal_change_password maps to this route — the portal's
-        # only credential-mutation handler — so the account's /mcp sessions
-        # are dropped here too (F-04): the user re-initializes from scratch
-        # after changing any of their stored credentials.
         await session_guard.drop_user_sessions(user.username)
         logger.info("Portal AnkiWeb credentials update for %r", user.username)
-        return _redirect_with_flash("/", "AnkiWeb credentials saved.", kind="success")
+        return _redirect_with_flash("/", "AnkiWeb credentials saved.", kind="success", request=request)
 
     async def portal_disconnect_credentials(request: Request) -> Response:
         user, err = _require_session(request)
@@ -3548,7 +3773,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             return _bad_request(f"Could not remove credentials: {e}", back_href="/", back_label="Back to portal")
         tool_sync_manager.invalidate_pretool_ttl(user.username)
         logger.info("Portal AnkiWeb credentials removed for %r", user.username)
-        return _redirect_with_flash("/", "AnkiWeb credentials removed.", kind="success")
+        return _redirect_with_flash("/", "AnkiWeb credentials removed.", kind="success", request=request)
 
     async def portal_test_credentials(request: Request) -> Response:
         user, err = _require_session(request)
@@ -3562,13 +3787,14 @@ def create_app(custom_settings: Optional[Settings] = None):
             return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
         if tool_sync_manager.maintenance_mode:
             return _redirect_with_flash(
-                "/", "Worker is currently in maintenance mode; checks are paused.", kind="error"
+                "/", "Worker is currently in maintenance mode; checks are paused.", kind="error", request=request
             )
         if not user.ankiweb_email or not user.ankiweb_password:
             return _redirect_with_flash(
                 "/",
                 "AnkiWeb credentials are not set — save them before testing.",
                 kind="error",
+                request=request,
             )
         try:
             await portal_registry.run(
@@ -3581,9 +3807,10 @@ def create_app(custom_settings: Optional[Settings] = None):
                 "/",
                 f"AnkiWeb login check failed: {redact_string(str(e))}",
                 kind="error",
+                request=request,
             )
         logger.info("Portal AnkiWeb credential check succeeded for %r", user.username)
-        return _redirect_with_flash("/", "AnkiWeb login check succeeded.", kind="success")
+        return _redirect_with_flash("/", "AnkiWeb login check succeeded.", kind="success", request=request)
 
     async def portal_change_password(request: Request) -> Response:
         user, err = _require_session(request)
@@ -3599,34 +3826,67 @@ def create_app(custom_settings: Optional[Settings] = None):
         new_password = str(form.get("new_password", ""))
         confirm_password = str(form.get("confirm_password", ""))
         if not current_password or not new_password:
-            return _redirect_with_flash("/", "Current and new password are required.", kind="error")
-        if len(new_password) < 8:
             return _redirect_with_flash(
-                "/", "New password must be at least 8 characters.", kind="error"
+                "/", "Current and new password are required.", kind="error", request=request
+            )
+        if not new_password.strip() or len(new_password) < MIN_PASSWORD_LENGTH:
+            return _redirect_with_flash(
+                "/",
+                f"New password must be at least {MIN_PASSWORD_LENGTH} characters and not whitespace-only.",
+                kind="error",
+                request=request,
             )
         if new_password != confirm_password:
-            return _redirect_with_flash("/", "New passwords do not match.", kind="error")
-        async with login_verify_capacity:
-            valid = await run_in_threadpool(store.verify_password, user.username, current_password)
+            return _redirect_with_flash(
+                "/", "New passwords do not match.", kind="error", request=request
+            )
+        ip = request.client.host if request.client else ""
+        if not app_rate_limiter.check(user.username, ip):
+            logger.warning("Portal change-password rate-limited for %r from %s", user.username, ip)
+            return HTMLResponse(
+                _message_page("Too many failed attempts. Please try again later.", "/", "Back to portal"),
+                status_code=429,
+            )
+        valid = False
+        timed_out = True
+        with anyio.move_on_after(10.0):
+            async with login_verify_capacity:
+                timed_out = False
+                valid = await run_in_threadpool(store.verify_password, user.username, current_password)
+        if timed_out:
+            return HTMLResponse(
+                _message_page("Server is busy; please try again shortly.", "/", "Back to portal"),
+                status_code=503,
+            )
         if not valid:
-            return _redirect_with_flash("/", "Current password is incorrect.", kind="error")
+            app_rate_limiter.record_failure(user.username, ip)
+            return _redirect_with_flash(
+                "/", "Current password is incorrect.", kind="error", request=request
+            )
+        app_rate_limiter.record_success(user.username, ip)
         try:
             await run_in_threadpool(store.set_password, user.username, new_password)
         except ValueError as e:
-            return _redirect_with_flash("/", f"Could not update password: {e}", kind="error")
+            return _redirect_with_flash("/", f"Could not update password: {e}", kind="error", request=request)
+        await run_in_threadpool(oauth_store.drop_user, user.username)
         await session_guard.drop_user_sessions(user.username)
         logger.info("Portal password changed for %r", user.username)
+        new_session_value = issue_session(app_settings.session_secret, user.username)
         response = _redirect_with_flash(
-            "/", "Password updated. Earlier sessions were signed out.", kind="success"
+            "/",
+            "Password updated. Earlier sessions and connected OAuth apps were signed out.",
+            kind="success",
+            request=request,
+            session_binding=new_session_value,
         )
         response.set_cookie(
             SESSION_COOKIE_NAME,
-            issue_session(app_settings.session_secret, user.username),
+            new_session_value,
             max_age=SESSION_TTL_SECONDS,
             path="/",
             httponly=True,
             samesite="lax",
-            secure=secure_cookies_enabled(),
+            secure=_is_secure_request(request),
         )
         return response
 
@@ -3642,13 +3902,13 @@ def create_app(custom_settings: Optional[Settings] = None):
             return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
         grant_id = str(form.get("grant_id", "")).strip()
         if not grant_id:
-            return _redirect_with_flash("/", "Missing OAuth grant ID.", kind="error")
+            return _redirect_with_flash("/", "Missing OAuth grant ID.", kind="error", request=request)
         revoked = await run_in_threadpool(oauth_store.revoke_grant, user.username, grant_id)
         await session_guard.drop_user_sessions(user.username)
         if not revoked:
-            return _redirect_with_flash("/", "OAuth client grant not found.", kind="error")
+            return _redirect_with_flash("/", "OAuth client grant not found.", kind="error", request=request)
         logger.info("Portal revoked OAuth grant %r for %r", grant_id, user.username)
-        return _redirect_with_flash("/", "OAuth client access revoked.", kind="success")
+        return _redirect_with_flash("/", "OAuth client access revoked.", kind="success", request=request)
 
     async def portal_sync_now(request: Request) -> Response:
         user, err = _require_session(request)
@@ -3660,28 +3920,20 @@ def create_app(custom_settings: Optional[Settings] = None):
             return too_large
         if not _csrf_ok(session_value, form):
             return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
-        # Maintenance gate (audit fix): this handler calls the registry's
-        # sync_user directly, so SyncManager's own gate never sees this path.
-        # Refuse BEFORE any registry call — an operator who paused writes must
-        # not be circumvented by the portal's sync button (no backup, no
-        # retention rotation, no AnkiWeb contact).
         if tool_sync_manager.maintenance_mode:
             return _redirect_with_flash(
                 "/",
                 "Worker is currently in maintenance mode; writes are paused.",
                 kind="error",
+                request=request,
             )
         if not user.ankiweb_email or not user.ankiweb_password:
-            # Inline notice, and no sync call (sync is opt-in per user).
             return _redirect_with_flash(
                 "/",
                 "AnkiWeb credentials are not set — save them below before syncing.",
                 kind="error",
+                request=request,
             )
-        # Optional user-chosen direction for the FULL_SYNC demand; the strict
-        # allowlist keeps anything but the two literal choices (or absent)
-        # from reaching the registry, whose wrong-direction sync is
-        # irreversible for the losing side.
         full_sync_direction = str(form.get("full_sync_direction", "")).strip()
         if full_sync_direction not in ("", "upload", "download"):
             return _bad_request(
@@ -3689,12 +3941,13 @@ def create_app(custom_settings: Optional[Settings] = None):
                 back_href="/",
                 back_label="Back to portal",
             )
-        # The result dict is rendered on a dedicated page: sync output is
-        # unbounded and would not fit the flash cookie.
         try:
             result = await portal_registry.sync_user(
-                user.username, user.ankiweb_email, user.ankiweb_password,
+                user.username,
+                user.ankiweb_email,
+                user.ankiweb_password,
                 full_sync_direction=full_sync_direction or None,
+                acquire_timeout=EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS,
             )
         except ValueError as e:
             # Account deleted mid-request; mirror the admin handlers' 400.
@@ -3742,29 +3995,29 @@ def create_app(custom_settings: Optional[Settings] = None):
         user, err = _require_session(request)
         if err:
             return err
-        # Same maintenance contract as the sync button: a paused worker must
-        # not write snapshots or rotate retention behind the operator's back.
-        if tool_sync_manager.maintenance_mode:
-            return _redirect_with_flash(
-                "/",
-                "Worker is currently in maintenance mode; writes are paused.",
-                kind="error",
-            )
         session_value = request.cookies.get(SESSION_COOKIE_NAME, "")
         form, too_large = await _read_bounded_form(request)
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
             return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+        # Maintenance gate AFTER body cap + CSRF (#29).
+        if tool_sync_manager.maintenance_mode:
+            return _redirect_with_flash(
+                "/",
+                "Worker is currently in maintenance mode; writes are paused.",
+                kind="error",
+                request=request,
+            )
         try:
             filename = await portal_registry.backup_user(user.username, "manual")
         except Exception as e:
             logger.error("Portal manual backup failed for %r: %s", user.username, e)
             return _redirect_with_flash(
-                "/", f"Backup failed: {redact_string(str(e))}", kind="error"
+                "/", f"Backup failed: {redact_string(str(e))}", kind="error", request=request
             )
         logger.info("Portal manual backup for %r: %r", user.username, filename)
-        return _redirect_with_flash("/", f"Snapshot created: {filename}.", kind="success")
+        return _redirect_with_flash("/", f"Snapshot created: {filename}.", kind="success", request=request)
 
     async def portal_backup_confirm(request: Request) -> Response:
         user, err = _require_session(request)
@@ -3787,21 +4040,20 @@ def create_app(custom_settings: Optional[Settings] = None):
         user, err = _require_session(request)
         if err:
             return err
-        # The maintenance pause must cover restore above all: it REPLACES the
-        # collection file (and takes a pre-restore snapshot + retention
-        # rotation on the way), none of which a paused worker may do.
-        if tool_sync_manager.maintenance_mode:
-            return _redirect_with_flash(
-                "/",
-                "Worker is currently in maintenance mode; writes are paused.",
-                kind="error",
-            )
         session_value = request.cookies.get(SESSION_COOKIE_NAME, "")
         form, too_large = await _read_bounded_form(request)
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
             return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+        # Maintenance gate AFTER body cap + CSRF (#29).
+        if tool_sync_manager.maintenance_mode:
+            return _redirect_with_flash(
+                "/",
+                "Worker is currently in maintenance mode; writes are paused.",
+                kind="error",
+                request=request,
+            )
         filename = str(form.get("file", ""))
         if await _backup_entry(user.username, filename) is None:
             return _bad_request(
@@ -3812,11 +4064,8 @@ def create_app(custom_settings: Optional[Settings] = None):
         except Exception as e:
             logger.error("Portal restore failed for %r from %r: %s", user.username, filename, e)
             return _redirect_with_flash(
-                "/", f"Restore failed: {redact_string(str(e))}", kind="error"
+                "/", f"Restore failed: {redact_string(str(e))}", kind="error", request=request
             )
-        # Audit F-08: the restore replaced the collection file wholesale, so
-        # the pre-tool TTL stamp describes a collection that no longer exists
-        # — drop it and let the next tool call re-sync from scratch.
         tool_sync_manager.invalidate_pretool_ttl(user.username)
         snapshot = str(result.get("pre_restore_snapshot", ""))
         logger.info(
@@ -3831,6 +4080,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             f"snapshot {snapshot}. The next AnkiWeb sync reconciles the differences "
             "— review the changes before syncing.",
             kind="success",
+            request=request,
         )
 
     async def portal_backup_download(request: Request) -> Response:
@@ -3842,10 +4092,16 @@ def create_app(custom_settings: Optional[Settings] = None):
             return _bad_request(
                 f"Unknown snapshot {filename!r}.", back_href="/", back_label="Back to portal"
             )
-        # The path is built from the validated name ONLY AFTER the exact-
-        # membership check above, so the filename can never carry a path.
-        # colpkg IS a zip, hence the media type.
-        path = await run_in_threadpool(portal_registry.backup_path, user.username, filename)
+        try:
+            path = await run_in_threadpool(portal_registry.backup_path, user.username, filename)
+        except ValueError as e:
+            return _bad_request(str(e), back_href="/", back_label="Back to portal")
+        if os.path.islink(path):
+            return _bad_request(
+                f"Refusing symlink snapshot {filename!r}.",
+                back_href="/",
+                back_label="Back to portal",
+            )
         return FileResponse(
             path,
             filename=filename,
@@ -3864,8 +4120,6 @@ def create_app(custom_settings: Optional[Settings] = None):
         flash = _peek_flash(request)
         accounts = await run_in_threadpool(store.list_users)
         global_patterns = tool_policy_store.get_patterns()
-        # Audit F-13: same no-cache posture as the portal — the admin page
-        # carries the flash cookie and CSRF forms and must never be cached.
         response = HTMLResponse(
             _admin_page(
                 user,
@@ -3875,11 +4129,12 @@ def create_app(custom_settings: Optional[Settings] = None):
                 global_patterns,
                 maintenance_mode=tool_sync_manager.maintenance_mode,
                 active_sessions=session_guard.active_session_count(),
+                policy_corrupt=tool_policy_store.is_corrupt(),
             ),
             headers={"Cache-Control": "no-store"},
         )
         if request.cookies.get(FLASH_COOKIE_NAME):
-            _clear_flash(response)  # consumed: render at most once
+            _clear_flash(response, request)  # consumed: render at most once
         return response
 
     async def admin_maintenance(request: Request) -> Response:
@@ -3900,7 +4155,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             if enabled
             else "Maintenance mode disabled — normal writes resumed."
         )
-        return _redirect_with_flash("/admin", notice, kind="success")
+        return _redirect_with_flash("/admin", notice, kind="success", request=request)
 
     async def admin_create_user(request: Request) -> Response:
         admin, err = _require_admin(request)
@@ -3917,13 +4172,16 @@ def create_app(custom_settings: Optional[Settings] = None):
         role = str(form.get("role", "user"))
         if not password:
             return _bad_request("Password must not be empty.")
+        if not password.strip() or len(password) < MIN_PASSWORD_LENGTH:
+            return _bad_request(
+                f"Password must be at least {MIN_PASSWORD_LENGTH} characters and not whitespace-only."
+            )
         try:
             _new_user, raw_token = await run_in_threadpool(store.create_user, username, password, role)
         except ValueError as e:
             return _bad_request(f"Could not create user: {e}")
         logger.info("Admin %r created account %r", admin.username, username)
-        # One-time token reveal so the admin can hand it to the new user.
-        return _redirect_with_flash("/admin", f"{username}\n{raw_token}", kind="token")
+        return _redirect_with_flash("/admin", f"{username}\n{raw_token}", kind="token", request=request)
 
     async def admin_reset_password(request: Request) -> Response:
         admin, err = _require_admin(request)
@@ -3939,15 +4197,18 @@ def create_app(custom_settings: Optional[Settings] = None):
         new_password = str(form.get("new_password", ""))
         if not new_password:
             return _bad_request("New password must not be empty.")
+        if not new_password.strip() or len(new_password) < MIN_PASSWORD_LENGTH:
+            return _bad_request(
+                f"New password must be at least {MIN_PASSWORD_LENGTH} characters and not whitespace-only."
+            )
         try:
             await run_in_threadpool(store.set_password, username, new_password)
         except ValueError as e:
             return _bad_request(f"Could not reset password: {e}")
-        # Audit F-04: close the target account's /mcp sessions along with the
-        # web-session epoch the store just bumped.
+        await run_in_threadpool(oauth_store.drop_user, username)
         await session_guard.drop_user_sessions(username)
         logger.info("Admin %r reset password of %r", admin.username, username)
-        return _redirect_with_flash("/admin", f"Password updated for {username}.", kind="success")
+        return _redirect_with_flash("/admin", f"Password updated for {username}.", kind="success", request=request)
 
     async def admin_regenerate_token(request: Request) -> Response:
         admin, err = _require_admin(request)
@@ -3964,11 +4225,10 @@ def create_app(custom_settings: Optional[Settings] = None):
             raw_token = await run_in_threadpool(store.regenerate_token, username)
         except ValueError as e:
             return _bad_request(f"Could not regenerate token: {e}")
-        # Audit F-04: /mcp transports created under the old token must not
-        # outlive it — close them so the client re-initializes on the new one.
+        await run_in_threadpool(oauth_store.drop_user, username)
         await session_guard.drop_user_sessions(username)
         logger.info("Admin %r regenerated token of %r", admin.username, username)
-        return _redirect_with_flash("/admin", f"{username}\n{raw_token}", kind="token")
+        return _redirect_with_flash("/admin", f"{username}\n{raw_token}", kind="token", request=request)
 
     async def admin_set_role(request: Request) -> Response:
         admin, err = _require_admin(request)
@@ -3982,9 +4242,6 @@ def create_app(custom_settings: Optional[Settings] = None):
             return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
         username = str(form.get("username", "")).strip()
         role = str(form.get("role", ""))
-        # Last-admin guard: count admins from the store BEFORE applying, so a
-        # demotion can never remove the only admin account (the service would
-        # be unadministerable; recovery would need the offline useradmin CLI).
         target = store.get(username)
         if (
             target is not None
@@ -4001,7 +4258,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         except ValueError as e:
             return _bad_request(f"Could not set role: {e}")
         logger.info("Admin %r set role of %r to %r", admin.username, username, role)
-        return _redirect_with_flash("/admin", f"Role of {username} set to {role}.", kind="success")
+        return _redirect_with_flash("/admin", f"Role of {username} set to {role}.", kind="success", request=request)
 
     async def admin_delete_user(request: Request) -> Response:
         admin, err = _require_admin(request)
@@ -4015,7 +4272,6 @@ def create_app(custom_settings: Optional[Settings] = None):
             return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
         username = str(form.get("username", "")).strip()
         confirm = str(form.get("confirm_username", "")).strip()
-        # Form-level confirmation: the exact username must be typed to delete.
         if not username or confirm != username:
             return _bad_request(
                 "Deletion not confirmed: type the account's username exactly to confirm."
@@ -4023,68 +4279,50 @@ def create_app(custom_settings: Optional[Settings] = None):
         target = store.get(username)
         if target is None:
             return _bad_request(f"Unknown user: {username}")
-        # Last-admin guard, counted from the store BEFORE any change: deleting
-        # the only admin would leave the service unadministerable (recovery
-        # would need the offline useradmin CLI). Checked before archiving so a
-        # refused deletion moves no data either.
         if target.role == "admin" and sum(1 for u in store.list_users() if u.role == "admin") <= 1:
             return _bad_request(
                 f"Cannot delete {username}: it is the last admin account. "
                 "Promote another account to admin first."
             )
+        # 1. Atomically remove the account record FIRST (#6): if the last-admin
+        # guard or store write fails, no data directory or session state has
+        # been disrupted.
         try:
-            # Archive FIRST: if the rename fails, the account record stays put
-            # rather than losing a user whose data could not be moved aside.
+            await run_in_threadpool(store.delete_user, username)
+        except ValueError as e:
+            return _bad_request(str(e))
+        # 2. Tear down in-memory/live serving state in isolated steps so one
+        # failure cannot prevent subsequent cleanup.
+        try:
+            await portal_registry.drop_user(username)
+        except Exception:
+            logger.exception("Failed dropping collection registry state for deleted user %r", username)
+        try:
+            await session_guard.drop_user_sessions(username)
+        except Exception:
+            logger.exception("Failed dropping MCP sessions for deleted user %r", username)
+        try:
+            await run_in_threadpool(oauth_store.drop_user, username)
+        except Exception:
+            logger.exception("Failed dropping OAuth state for deleted user %r", username)
+        try:
+            tool_usage_log.drop_user(username)
+        except Exception:
+            logger.exception("Failed dropping tool usage log for deleted user %r", username)
+        try:
+            await tool_sync_manager.drop_user(username)
+        except Exception:
+            logger.exception("Failed dropping sync manager state for deleted user %r", username)
+        # 3. Archive users/<username> and ledgers/<username> LAST, after handles
+        # and sessions are closed.
+        archive_path: Optional[str] = None
+        try:
             archive_path = await run_in_threadpool(
                 _archive_user_data, app_settings.data_dir, username
             )
         except (OSError, ValueError) as e:
-            logger.error("Failed to archive data directory for %r: %s", username, e)
-            return _bad_request(f"Deletion failed while archiving data: {e}")
+            logger.error("Failed to archive data directory for deleted user %r: %s", username, e)
         try:
-            await run_in_threadpool(store.delete_user, username)
-        except ValueError as e:
-            # The in-lock last-admin guard raced a concurrent admin change
-            # after the pre-check above. The data directory was ALREADY
-            # archived, so be honest about the divergence rather than 500:
-            # the account record survives and its collection restarts empty
-            # (recoverable by an operator from the deleted/ archive).
-            logger.error(
-                "Delete of %r failed the store-level last-admin guard AFTER archiving: %s",
-                username, e,
-            )
-            return _bad_request(
-                f"{e} The account's data was already archived to {archive_path}; "
-                "the account still exists and will start with an empty collection. "
-                "Restore it from the archive if needed."
-            )
-        # Detach every serving state keyed by the username (audit fix): the
-        # open Collection handle, the cached registry state and the in-memory
-        # idempotency ledger would otherwise survive deletion and be handed
-        # to an account recreated under the same name — the recreated user's
-        # reads/writes and portal stats would come from the previous person's
-        # archived collection. Unknown usernames and never-opened users are a
-        # harmless no-op.
-        await portal_registry.drop_user(username)
-        # Audit F-04: and close every /mcp session the deleted account owned,
-        # so no transport keyed to its credential survives the deletion.
-        await session_guard.drop_user_sessions(username)
-        # Audit F-01: also drop the per-username state in the OAuth store
-        # (authorization codes + refresh grants), the tool-usage log buffer
-        # and the sync manager's TTL stamp/mutation lock — all keyed by the
-        # username string, so a recreated account would otherwise inherit the
-        # previous holder's connector grants, tool history and sync state.
-        # Unknown usernames are a harmless no-op in each.
-        oauth_store.drop_user(username)
-        tool_usage_log.drop_user(username)
-        await tool_sync_manager.drop_user(username)
-        try:
-            # And move the on-disk ledger aside (into the same deleted/
-            # archive), or a recreate — even after a restart — would reload
-            # the previous account's idempotency keys. Runs AFTER drop_user so
-            # no in-flight sync can resurrect the path mid-rename; a failure
-            # here cannot be rolled back (the record is already deleted), so
-            # it is logged for the operator instead of aborting.
             ledger_archive = await run_in_threadpool(
                 _archive_ledger_dir, app_settings.data_dir, username, archive_path
             )
@@ -4099,7 +4337,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             ledger_archive or "no ledger directory",
         )
         notice = f"Deleted {username}." + (" Data directory moved to deleted/." if archive_path else "")
-        return _redirect_with_flash("/admin", notice, kind="success")
+        return _redirect_with_flash("/admin", notice, kind="success", request=request)
 
     # -- Portal Tools page + tool-disable rules (session, CSRF-protected) ----
 
@@ -4117,7 +4355,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             headers={"Cache-Control": "no-store"},
         )
         if request.cookies.get(FLASH_COOKIE_NAME):
-            _clear_flash(response)  # consumed: render at most once
+            _clear_flash(response, request)  # consumed: render at most once
         return response
 
     async def portal_tools_disabled(request: Request) -> Response:
@@ -4134,19 +4372,17 @@ def create_app(custom_settings: Optional[Settings] = None):
             patterns = parse_pattern_text(str(form.get("patterns", "")))
         except ValueError as e:
             return _redirect_with_flash(
-                "/portal/tools", f"Rule rejected: {e}", kind="error"
+                "/portal/tools", f"Rule rejected: {e}", kind="error", request=request
             )
         try:
             await run_in_threadpool(store.set_disabled_tool_patterns, user.username, patterns)
         except ValueError as e:
-            # Account deleted between the session check and the mutation;
-            # mirror the sibling portal handlers' 400-instead-of-500 posture.
-            return _redirect_with_flash("/portal/tools", f"Could not save rules: {e}", kind="error")
+            return _redirect_with_flash("/portal/tools", f"Could not save rules: {e}", kind="error", request=request)
         logger.info(
             "Portal tool rules updated for %r: %d pattern(s)", user.username, len(patterns)
         )
         return _redirect_with_flash(
-            "/portal/tools", f"Saved {len(patterns)} tool rule(s).", kind="success"
+            "/portal/tools", f"Saved {len(patterns)} tool rule(s).", kind="success", request=request
         )
 
     async def admin_tool_rules(request: Request) -> Response:
@@ -4166,7 +4402,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         await run_in_threadpool(tool_policy_store.set_patterns, patterns)
         logger.info("Admin %r set %d global tool rule(s)", admin.username, len(patterns))
         return _redirect_with_flash(
-            "/admin", f"Saved {len(patterns)} global tool rule(s).", kind="success"
+            "/admin", f"Saved {len(patterns)} global tool rule(s).", kind="success", request=request
         )
 
     app.add_route("/static/app.css", static_css, methods=["GET"])
@@ -4248,6 +4484,11 @@ def create_app(custom_settings: Optional[Settings] = None):
             await asyncio.sleep(COLLECTION_IDLE_SWEEP_SECONDS)
             try:
                 await registry_to_close.close_idle()
+                await run_in_threadpool(
+                    _purge_expired_deleted_archives,
+                    app_settings.data_dir,
+                    app_settings.deleted_archive_retention_days,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -4287,14 +4528,21 @@ def _bootstrap_first_admin(app_settings: Settings) -> None:
     tested by test_first_boot_bootstrap_visible_to_serving_app.
     """
     global user_store, sync_manager
+    enc_secret = get_encryption_secret(app_settings)
     user_store = UserStore(
-        app_settings.users_file, encryption_secret=get_encryption_secret(app_settings)
+        app_settings.users_file,
+        encryption_secret=enc_secret or None,
+        bootstrap_credentials_path=os.path.join(
+            app_settings.data_dir, "initial-admin-password.txt"
+        ),
+        require_encryption=bool(enc_secret),
     )
     sync_manager = SyncManager(collection_registry, user_store, app_settings)
     if not user_store.list_users():
         username = app_settings.admin_username or "admin"
         generated = not app_settings.admin_password
         password = app_settings.admin_password or secrets.token_urlsafe(18)
+        credentials_path: Optional[str] = None
         if generated:
             # Persist BEFORE creating the account: if the password cannot be
             # stored, do not create an admin nobody can log in as.
@@ -4311,6 +4559,9 @@ def _bootstrap_first_admin(app_settings: Settings) -> None:
         try:
             user_store.bootstrap_admin(username, password)
         except ValueError as e:
+            if credentials_path is not None:
+                with suppress(OSError):
+                    os.unlink(credentials_path)
             logger.error("FATAL: cannot bootstrap the initial admin account: %s", e)
             raise SystemExit(1)
         if generated:

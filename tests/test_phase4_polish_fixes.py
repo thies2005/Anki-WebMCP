@@ -286,10 +286,10 @@ def test_oauth_store_bounds_pending_codes_evicting_soonest_expiring(tmp_path):
 
     issued = []
     sizes = []
-    for _ in range(cap + 5):
+    for i in range(cap + 5):
         issued.append(
             store.issue_code(
-                "client", "http://localhost/callback", "alice", "read", "challenge"
+                "client", "http://localhost/callback", f"user-{i // 10}", "read", "challenge"
             )
         )
         sizes.append(len(store._codes))
