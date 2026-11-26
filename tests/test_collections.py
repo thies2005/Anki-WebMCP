@@ -8,7 +8,10 @@ tmp_path data_dir and closes everything on teardown.
 import asyncio
 import json
 import os
+import sqlite3
+import threading
 import time
+import zipfile
 
 import pytest
 import pytest_asyncio
@@ -87,6 +90,36 @@ async def test_user_collections_are_isolated(make_registry):
 
 
 # -- serialization --------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_cancellation_keeps_user_lock_until_worker_finishes(make_registry):
+    reg = make_registry()
+    entered = threading.Event()
+    finish = threading.Event()
+
+    def blocked_write(col):
+        entered.set()
+        assert finish.wait(5)
+        add_basic_note(col, "first write")
+
+    first = asyncio.create_task(reg.run("alice", blocked_write))
+    second = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        second = asyncio.create_task(reg.run("alice", count_notes))
+        await asyncio.sleep(0)
+        assert await reg.run("bob", count_notes) == 0
+        assert not first.done()
+        assert not second.done()
+    finally:
+        finish.set()
+        await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
+
+    assert first.cancelled()
+    assert second.result() == 1
 
 
 @pytest.mark.asyncio
@@ -979,6 +1012,75 @@ async def test_restore_of_oldest_snapshot_at_retention_cap_reads_target_before_p
     # run() reopened the restored file — the unbacked change is gone again.
     assert not reg.is_open("petra")
     assert await reg.run("petra", count_notes) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_restore_finishes_ledger_reset_before_releasing_collection(make_registry, monkeypatch):
+    reg = make_registry()
+    await reg.run("alice", add_basic_note, "original note")
+    backup = await reg.backup_user("alice", "manual")
+    await reg.run("alice", add_basic_note, "later note")
+    ledger = reg.ledger("alice")
+    await ledger.record_success("later-write", {"created": True})
+    original_clear = ledger.clear
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_clear():
+        started.set()
+        await resume.wait()
+        await original_clear()
+
+    monkeypatch.setattr(ledger, "clear", pause_clear)
+    restore = asyncio.create_task(reg.restore_backup("alice", backup))
+    read = None
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        restore.cancel()
+        await asyncio.sleep(0)
+        read = asyncio.create_task(reg.run("alice", count_notes))
+        await asyncio.sleep(0)
+        assert not restore.done()
+        assert not read.done()
+    finally:
+        resume.set()
+        await asyncio.gather(restore, *([read] if read is not None else []), return_exceptions=True)
+
+    assert restore.cancelled()
+    assert await ledger.get("later-write") is None
+    assert read.result() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_sqlite", [False, True], ids=["corrupt-sqlite", "unrelated-sqlite"])
+async def test_restore_rejects_an_unusable_database_without_touching_live_state(make_registry, tmp_path, valid_sqlite):
+    reg = make_registry()
+    await reg.run("alice", add_basic_note, "keep this note")
+    ledger = reg.ledger("alice")
+    await ledger.record_success("existing-write", {"created": True})
+    snapshot = await reg.backup_user("alice", "manual")
+    backup_path = reg.backup_path("alice", snapshot)
+
+    if valid_sqlite:
+        unrelated_path = tmp_path / "unrelated.sqlite"
+        connection = sqlite3.connect(unrelated_path)
+        try:
+            connection.execute("CREATE TABLE other_data (id INTEGER)")
+        finally:
+            connection.close()
+        payload = unrelated_path.read_bytes()
+    else:
+        payload = b"SQLite format 3\x00" + bytes(128)
+    with zipfile.ZipFile(backup_path, "w") as archive:
+        archive.writestr("collection.anki2", payload)
+
+    with pytest.raises(ValueError, match="valid Anki collection"):
+        await reg.restore_backup("alice", snapshot)
+
+    assert await reg.run("alice", count_notes) == 1
+    assert (await ledger.get("existing-write"))["data"] == {"created": True}
+    assert [entry["filename"] for entry in reg.list_backups("alice")] == [snapshot]
+    assert not list(tmp_path.glob("users/alice/.restore-*"))
 
 
 @pytest.mark.asyncio

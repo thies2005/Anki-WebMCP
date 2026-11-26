@@ -31,9 +31,9 @@ import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from .collections import CollectionRegistry
+from .collections import CollectionRegistry, _finish_before_cancel
 from .config import Settings, get_settings
-from .ledger import hash_idempotency_payload
+from .ledger import IdempotencyLedger, hash_idempotency_payload
 from .logging_util import redact_string
 from .models import MutationResponse, SyncStatus
 from .users import UserStore
@@ -257,10 +257,7 @@ class SyncManager:
         demands a user-chosen full-sync direction; a failure of that kind
         carries ``full_sync_required: True`` back to the client.
         """
-        if self._maintenance_mode:
-            # Same gate as the mutation path, translated to this method's dict
-            # response shape: everything skipped, no sync attempted, no ledger
-            # write (the key is not consumed).
+        def paused_response():
             logger.warning("Rejected sync for %r: worker is in maintenance mode", username)
             return {
                 "success": False,
@@ -269,9 +266,8 @@ class SyncManager:
                 "warnings": [],
             }
 
-        email, password = self._user_credentials(username)
-        warnings: List[str] = []
-        ledger = self.registry.ledger(username)
+        if self._maintenance_mode:
+            return paused_response()
 
         operation_name = "sync_collection"
         req_hash = (
@@ -285,6 +281,10 @@ class SyncManager:
         # The ledger check -> sync -> record sequence runs under the same
         # per-user mutation lock as execute_mutation (audit F-08).
         async with await self._user_mutation_lock(username):
+            if self._maintenance_mode:
+                return paused_response()
+            email, password = self._user_credentials(username)
+            ledger = self.registry.ledger(username)
             if idempotency_key:
                 existing = await ledger.get(idempotency_key)
                 if existing:
@@ -327,87 +327,109 @@ class SyncManager:
                             "warnings": [_REPLAY_WARNING.format(existing.get("timestamp"))],
                         }
 
-            result = await self.registry.sync_user(
-                username,
-                email,
-                password,
-                on_step=self._on_step(username),
-                full_sync_direction=full_sync_direction,
-                acquire_timeout=EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS,
+            if self._maintenance_mode:
+                return paused_response()
+            sync = self._sync_and_record(
+                username, email, password, full_sync_direction,
+                ledger, idempotency_key, operation_name, req_hash,
             )
+            if not idempotency_key:
+                return await sync
+            return await _finish_before_cancel(asyncio.create_task(sync))
 
-            if result.get("success"):
-                data = {"output": result.get("output", "")}
-                if idempotency_key:
-                    try:
-                        await ledger.record_success(
-                            idempotency_key,
-                            data,
-                            operation=operation_name,
-                            request_hash=req_hash,
-                        )
-                    except Exception as e:
-                        logger.error(
-                            "Failed to commit idempotency record for sync key %r: %s",
-                            idempotency_key[:64],
-                            e,
-                        )
-                        warnings.append(_LEDGER_WRITE_WARNING)
-                logger.info("Manual synchronization with AnkiWeb completed for %r", username)
-                # Local and AnkiWeb just agreed — coordinate the pre-tool
-                # cooldown so the next tool call does not immediately re-sync
-                # within the TTL window (audit F-08).
-                self.record_explicit_sync(username)
-                return {
-                    "success": True,
-                    "sync_status": SyncStatus(pre_sync="ok", post_sync="ok").model_dump(),
-                    "message": "Synchronization completed successfully.",
-                    # Same key set as an idempotent replay: the payload recorded
-                    # above is echoed back verbatim.
-                    "data": data,
-                    "warnings": warnings,
-                }
+    async def _sync_and_record(
+        self,
+        username: str,
+        email: str,
+        password: str,
+        full_sync_direction: Optional[str],
+        ledger: IdempotencyLedger,
+        idempotency_key: Optional[str],
+        operation_name: str,
+        req_hash: Optional[str],
+    ) -> Dict[str, Any]:
+        warnings: List[str] = []
+        result = await self.registry.sync_user(
+            username,
+            email,
+            password,
+            on_step=self._on_step(username),
+            full_sync_direction=full_sync_direction,
+            acquire_timeout=EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS,
+        )
 
-            err_msg = redact_string(str(result.get("error", "unknown error")))
-            if result.get("outcome_unknown"):
-                # Network-layer failure mid-transfer: NO ledger record, and the
-                # client must learn the outcome is unknowable.
-                logger.error("Synchronization outcome UNKNOWN for %r: %s", username, err_msg)
-                warnings.append(
-                    "The synchronization transfer may or may not have been applied; the outcome is "
-                    "UNKNOWN. The idempotency key was NOT recorded. Verify the AnkiWeb state before "
-                    "retrying with the same key."
-                )
-            elif idempotency_key:
+        if result.get("success"):
+            data = {"output": result.get("output", "")}
+            if idempotency_key:
                 try:
-                    await ledger.record_failure(
+                    await ledger.record_success(
                         idempotency_key,
-                        err_msg,
+                        data,
                         operation=operation_name,
                         request_hash=req_hash,
                     )
                 except Exception as e:
                     logger.error(
-                        "Failed to record idempotency failure for sync key %r: %s",
+                        "Failed to commit idempotency record for sync key %r: %s",
                         idempotency_key[:64],
                         e,
                     )
                     warnings.append(_LEDGER_WRITE_WARNING)
-            else:
-                logger.error("Synchronization failed for %r: %s", username, err_msg)
-            response: Dict[str, Any] = {
-                "success": False,
-                "sync_status": SyncStatus(pre_sync="ok", post_sync="failed", post_sync_error=err_msg).model_dump(),
-                "message": f"Synchronization error: {err_msg}",
+            logger.info("Manual synchronization with AnkiWeb completed for %r", username)
+            # Local and AnkiWeb just agreed — coordinate the pre-tool
+            # cooldown so the next tool call does not immediately re-sync
+            # within the TTL window (audit F-08).
+            self.record_explicit_sync(username)
+            return {
+                "success": True,
+                "sync_status": SyncStatus(pre_sync="ok", post_sync="ok").model_dump(),
+                "message": "Synchronization completed successfully.",
+                # Same key set as an idempotent replay: the payload recorded
+                # above is echoed back verbatim.
+                "data": data,
                 "warnings": warnings,
             }
-            if result.get("outcome_unknown"):
-                response["outcome_unknown"] = True
-            if result.get("full_sync_required"):
-                # Lets MCP clients (and the LLM driving them) retry with an
-                # explicit full_sync_direction instead of a blind re-call.
-                response["full_sync_required"] = True
-            return response
+
+        err_msg = redact_string(str(result.get("error", "unknown error")))
+        if result.get("outcome_unknown"):
+            # Network-layer failure mid-transfer: NO ledger record, and the
+            # client must learn the outcome is unknowable.
+            logger.error("Synchronization outcome UNKNOWN for %r: %s", username, err_msg)
+            warnings.append(
+                "The synchronization transfer may or may not have been applied; the outcome is "
+                "UNKNOWN. The idempotency key was NOT recorded. Verify the AnkiWeb state before "
+                "retrying with the same key."
+            )
+        elif idempotency_key:
+            try:
+                await ledger.record_failure(
+                    idempotency_key,
+                    err_msg,
+                    operation=operation_name,
+                    request_hash=req_hash,
+                )
+            except Exception as e:
+                logger.error(
+                    "Failed to record idempotency failure for sync key %r: %s",
+                    idempotency_key[:64],
+                    e,
+                )
+                warnings.append(_LEDGER_WRITE_WARNING)
+        else:
+            logger.error("Synchronization failed for %r: %s", username, err_msg)
+        response: Dict[str, Any] = {
+            "success": False,
+            "sync_status": SyncStatus(pre_sync="ok", post_sync="failed", post_sync_error=err_msg).model_dump(),
+            "message": f"Synchronization error: {err_msg}",
+            "warnings": warnings,
+        }
+        if result.get("outcome_unknown"):
+            response["outcome_unknown"] = True
+        if result.get("full_sync_required"):
+            # Lets MCP clients (and the LLM driving them) retry with an
+            # explicit full_sync_direction instead of a blind re-call.
+            response["full_sync_required"] = True
+        return response
 
     # -- mutation write-safety -----------------------------------------------------
 
@@ -446,6 +468,16 @@ class SyncManager:
         async with self._locks_guard:
             self._mutation_locks.pop(username, None)
 
+    async def restore_backup(self, username: str, filename: str) -> Dict[str, Any]:
+        """Order the restore and its ledger reset with tool mutations and sync."""
+        async def restore_and_invalidate() -> Dict[str, Any]:
+            result = await self.registry.restore_backup(username, filename)
+            self.invalidate_pretool_ttl(username)
+            return result
+
+        async with await self._user_mutation_lock(username):
+            return await _finish_before_cancel(asyncio.create_task(restore_and_invalidate()))
+
     async def execute_mutation(
         self,
         username: str,
@@ -465,9 +497,7 @@ class SyncManager:
         5. Return the schema-compatible MutationResponse (sync_status stays
            fully "skipped": explicit sync is a separate tool now).
         """
-        warnings: List[str] = []
-
-        if self._maintenance_mode:
+        def paused_response() -> MutationResponse:
             logger.warning("Rejected '%s': worker is in maintenance mode", operation_name)
             return MutationResponse(
                 success=False,
@@ -476,6 +506,9 @@ class SyncManager:
                 error="Worker is currently in maintenance mode; writes are paused.",
             )
 
+        if self._maintenance_mode:
+            return paused_response()
+
         req_hash = (
             hash_idempotency_payload(operation_name, request_payload)
             if idempotency_key
@@ -483,6 +516,8 @@ class SyncManager:
         )
 
         async with await self._user_mutation_lock(username):
+            if self._maintenance_mode:
+                return paused_response()
             ledger = self.registry.ledger(username)
 
             if idempotency_key:
@@ -531,67 +566,88 @@ class SyncManager:
                             warnings=[_REPLAY_WARNING.format(existing.get("timestamp"))],
                         )
 
-            local_data: Any = None
-            try:
-                logger.info("Applying local mutation for '%s' (user %r)...", operation_name, username)
-                local_data = await mutation_fn()
-                local_status = "committed"
-            except Exception as e:
-                local_status = "failed"
-                err_msg = redact_string(str(e))
-                # %r (not %s): err_msg embeds client-controlled content VERBATIM
-                # (e.g. a find_and_replace regex=true pattern inside a backend
-                # regex parse error) — %s would let one tool call author
-                # multi-line log records (CWE-117). The client-facing error
-                # below keeps the raw text: a structured JSON field is one value.
-                logger.error("Local mutation '%s' failed: %r", operation_name, err_msg)
-                if idempotency_key:
-                    try:
-                        await ledger.record_failure(
-                            idempotency_key,
-                            err_msg,
-                            operation=operation_name,
-                            request_hash=req_hash,
-                        )
-                    except Exception as ledger_exc:
-                        logger.error(
-                            "Failed to record idempotency failure for key %r: %s",
-                            idempotency_key[:64],
-                            ledger_exc,
-                        )
-                        warnings.append(_LEDGER_WRITE_WARNING)
-                return MutationResponse(
-                    success=False,
-                    local_status=local_status,
-                    sync_status=SyncStatus(),
-                    error=err_msg,
-                    warnings=warnings,
-                )
+            if self._maintenance_mode:
+                return paused_response()
+            mutation = self._apply_and_record_mutation(
+                username, operation_name, mutation_fn, ledger, idempotency_key, req_hash,
+            )
+            if not idempotency_key:
+                return await mutation
+            # A cancelled caller can retry the key once the write and its
+            # ledger entry have both completed under this lock.
+            return await _finish_before_cancel(asyncio.create_task(mutation))
 
+    async def _apply_and_record_mutation(
+        self,
+        username: str,
+        operation_name: str,
+        mutation_fn: Callable[[], Awaitable[Any]],
+        ledger: IdempotencyLedger,
+        idempotency_key: Optional[str],
+        req_hash: Optional[str],
+    ) -> MutationResponse:
+        warnings: List[str] = []
+        local_data: Any = None
+        try:
+            logger.info("Applying local mutation for '%s' (user %r)...", operation_name, username)
+            local_data = await mutation_fn()
+            local_status = "committed"
+        except Exception as e:
+            local_status = "failed"
+            err_msg = redact_string(str(e))
+            # %r (not %s): err_msg embeds client-controlled content VERBATIM
+            # (e.g. a find_and_replace regex=true pattern inside a backend
+            # regex parse error) — %s would let one tool call author
+            # multi-line log records (CWE-117). The client-facing error
+            # below keeps the raw text: a structured JSON field is one value.
+            logger.error("Local mutation '%s' failed: %r", operation_name, err_msg)
             if idempotency_key:
                 try:
-                    await ledger.record_success(
+                    await ledger.record_failure(
                         idempotency_key,
-                        local_data,
+                        err_msg,
                         operation=operation_name,
                         request_hash=req_hash,
                     )
-                except Exception as e:
+                except Exception as ledger_exc:
                     logger.error(
-                        "Failed to commit idempotency record for key %r: %s",
+                        "Failed to record idempotency failure for key %r: %s",
                         idempotency_key[:64],
-                        e,
+                        ledger_exc,
                     )
                     warnings.append(_LEDGER_WRITE_WARNING)
-
-            nudge = self._sync_nudge(username)
-            if nudge:
-                warnings.append(nudge)
-
             return MutationResponse(
-                success=True,
+                success=False,
                 local_status=local_status,
                 sync_status=SyncStatus(),
-                data=local_data,
+                error=err_msg,
                 warnings=warnings,
             )
+
+        if idempotency_key:
+            try:
+                await ledger.record_success(
+                    idempotency_key,
+                    local_data,
+                    operation=operation_name,
+                    request_hash=req_hash,
+                )
+            except Exception as e:
+                logger.error(
+                    "Failed to commit idempotency record for key %r: %s",
+                    idempotency_key[:64],
+                    e,
+                )
+                warnings.append(_LEDGER_WRITE_WARNING)
+
+        nudge = self._sync_nudge(username)
+        if nudge:
+            warnings.append(nudge)
+
+        return MutationResponse(
+            success=True,
+            local_status=local_status,
+            sync_status=SyncStatus(),
+            data=local_data,
+            warnings=warnings,
+        )

@@ -10,6 +10,7 @@ own snapshot listing, so the tests pin: CSRF on every POST, traversal and
 unknown names refused with 400, and another account's snapshot refused.
 """
 
+import asyncio
 import re
 
 import httpx
@@ -80,6 +81,62 @@ def _add_note(col, front, back="back"):
 
 def _count_notes(col):
     return len(col.find_notes(""))
+
+
+@pytest.mark.asyncio
+async def test_restore_does_not_overtake_mutation_ledger_commit(client, monkeypatch):
+    from src.main import collection_registry, sync_manager
+
+    _login(client)
+    csrf = _csrf_from((await client.get("/")).text)
+    snapshot = await collection_registry.backup_user("alice", "manual")
+    ledger = collection_registry.ledger("alice")
+    record_success = ledger.record_success
+    record_started = asyncio.Event()
+    resume_record = asyncio.Event()
+    restore_started = asyncio.Event()
+    entered_registry = asyncio.Event()
+
+    async def pause_record(*args, **kwargs):
+        record_started.set()
+        await resume_record.wait()
+        await record_success(*args, **kwargs)
+
+    real_restore = collection_registry.restore_backup
+    real_lock = sync_manager._user_mutation_lock
+
+    async def observe_restore(*args, **kwargs):
+        entered_registry.set()
+        restore_started.set()
+        return await real_restore(*args, **kwargs)
+
+    async def observe_lock(username):
+        restore_started.set()
+        return await real_lock(username)
+
+    async def mutation():
+        return await collection_registry.run("alice", _add_note, "removed by restore")
+
+    monkeypatch.setattr(ledger, "record_success", pause_record)
+    monkeypatch.setattr(collection_registry, "restore_backup", observe_restore)
+    write = asyncio.create_task(sync_manager.execute_mutation("alice", "add_notes", mutation, "restore-race"))
+    restore = None
+    try:
+        await asyncio.wait_for(record_started.wait(), 3)
+        monkeypatch.setattr(sync_manager, "_user_mutation_lock", observe_lock)
+        restore = asyncio.create_task(
+            client.post("/portal/backup/restore", data={"csrf_token": csrf, "file": snapshot})
+        )
+        await asyncio.wait_for(restore_started.wait(), 3)
+        assert not entered_registry.is_set()
+    finally:
+        resume_record.set()
+        await asyncio.gather(write, *([restore] if restore is not None else []), return_exceptions=True)
+
+    assert write.result().success
+    assert restore.result().status_code == 303
+    assert await collection_registry.run("alice", _count_notes) == 0
+    assert await ledger.get("restore-race") is None
 
 
 # ---------------------------------------------------------------------------

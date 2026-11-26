@@ -3752,7 +3752,6 @@ def create_app(custom_settings: Optional[Settings] = None):
                 "/", "Both AnkiWeb email and password are required.", kind="error", request=request
             )
         await run_in_threadpool(store.set_ankiweb_credentials, user.username, email, password)
-        tool_sync_manager.invalidate_pretool_ttl(user.username)
         await session_guard.drop_user_sessions(user.username)
         logger.info("Portal AnkiWeb credentials update for %r", user.username)
         return _redirect_with_flash("/", "AnkiWeb credentials saved.", kind="success", request=request)
@@ -4060,7 +4059,7 @@ def create_app(custom_settings: Optional[Settings] = None):
                 f"Unknown snapshot {filename!r}.", back_href="/", back_label="Back to portal"
             )
         try:
-            result = await portal_registry.restore_backup(user.username, filename)
+            result = await tool_sync_manager.restore_backup(user.username, filename)
         except Exception as e:
             logger.error("Portal restore failed for %r from %r: %s", user.username, filename, e)
             return _redirect_with_flash(

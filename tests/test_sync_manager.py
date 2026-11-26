@@ -8,6 +8,7 @@ per-user collections in a tmp data dir.
 
 import asyncio
 import os
+import threading
 
 import pytest
 import pytest_asyncio
@@ -36,6 +37,39 @@ async def note_count(reg, username: str) -> int:
         return len(col.find_notes("*"))
 
     return await reg.run(username, _count)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_mutation_can_be_retried_without_duplicate_write(env):
+    reg, _, manager = env
+    started = threading.Event()
+    resume = threading.Event()
+
+    def write(col):
+        started.set()
+        assert resume.wait(5)
+        return add_basic_note(col, "request with a lost response")
+
+    async def mutation():
+        return await reg.run("alice", write)
+
+    async def request():
+        return await manager.execute_mutation("alice", "add_notes", mutation, "retry-key")
+
+    first = asyncio.create_task(request())
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        first.cancel()
+        await asyncio.sleep(0)
+    finally:
+        resume.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+    assert first.cancelled()
+    retried = await request()
+    assert retried.success
+    assert await note_count(reg, "alice") == 1
+    assert retried.data == (await reg.ledger("alice").get("retry-key"))["data"]
 
 
 @pytest_asyncio.fixture
@@ -89,6 +123,40 @@ async def _patch_sync_user(monkeypatch, reg, result):
     return calls
 
 
+@pytest.mark.asyncio
+async def test_queued_mutation_and_sync_respect_maintenance(env, monkeypatch):
+    reg, _, manager = env
+    calls = await _patch_sync_user(monkeypatch, reg, {"success": True})
+
+    async def mutate():
+        calls.append("mutation")
+
+    async with await manager._user_mutation_lock("alice"):
+        write = asyncio.create_task(manager.execute_mutation("alice", "edit", mutate, "edit-key"))
+        sync = asyncio.create_task(manager.sync_now("alice", idempotency_key="sync-key"))
+        await asyncio.sleep(0)  # Both requests are queued behind the held lock.
+        manager.set_maintenance_mode(True)
+
+    result, synced = await asyncio.gather(write, sync)
+    assert result.local_status == "skipped"
+    assert synced["sync_status"]["post_sync"] == "skipped"
+    assert not calls
+    assert await reg.ledger("alice").get("edit-key") is None
+    assert await reg.ledger("alice").get("sync-key") is None
+
+
+@pytest.mark.asyncio
+async def test_waiting_sync_reads_current_credentials(env, monkeypatch):
+    reg, store, manager = env
+    calls = await _patch_sync_user(monkeypatch, reg, {"success": True})
+    async with await manager._user_mutation_lock("alice"):
+        sync = asyncio.create_task(manager.sync_now("alice"))
+        await asyncio.sleep(0)
+        store.set_ankiweb_credentials("alice", "updated@example.com", "new-password")
+    assert (await sync)["success"]
+    assert calls[0]["email"] == "updated@example.com"
+
+
 # -- explicit sync ----------------------------------------------------------------
 
 
@@ -124,6 +192,36 @@ async def test_sync_success_records_ledger(env, monkeypatch, tmp_path):
     assert record["status"] == "committed"
     assert record["data"] == {"output": "SyncOutput(...)"}
     assert "timestamp" in record
+
+
+@pytest.mark.asyncio
+async def test_cancelled_keyed_sync_records_result_before_retry(env, monkeypatch):
+    reg, _, manager = env
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    calls = 0
+
+    async def sync_user(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await resume.wait()
+        return {"success": True, "output": "first sync result"}
+
+    monkeypatch.setattr(reg, "sync_user", sync_user)
+    first = asyncio.create_task(manager.sync_now("alice", idempotency_key="sync-retry"))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        first.cancel()
+        await asyncio.sleep(0)
+    finally:
+        resume.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+    assert first.cancelled()
+    retried = await manager.sync_now("alice", idempotency_key="sync-retry")
+    assert retried["data"] == {"output": "first sync result"}
+    assert calls == 1
 
 
 @pytest.mark.asyncio

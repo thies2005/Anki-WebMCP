@@ -55,16 +55,20 @@ Locking model:
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import logging
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
 import zipfile
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 from urllib.parse import urlparse
 
 from anki.collection import Collection
@@ -76,6 +80,37 @@ from .ledger import MAX_ENTRIES as LEDGER_MAX_ENTRIES
 from .ledger import IdempotencyLedger
 from .logging_util import redact_string
 from .users import USERNAME_RE
+
+_T = TypeVar("_T")
+
+
+async def _finish_before_cancel(operation: asyncio.Future[_T]) -> _T:
+    """Retain the caller's locks until work already started has finished."""
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        while not operation.done():
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not operation.cancelled():
+            operation.exception()  # Observe any error while preserving the caller's cancellation.
+        raise
+
+
+async def _collection_worker(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    # Executor futures are independent of asyncio Tasks, including during
+    # shutdown. Shielding keeps cancellation from releasing a collection lock
+    # while native code in this worker is still using the handle.
+    loop = asyncio.get_running_loop()
+    call = functools.partial(fn, *args, **kwargs)
+    worker = loop.run_in_executor(None, contextvars.copy_context().run, call)
+    return await _finish_before_cancel(worker)
+
+
 
 def _backport_decompress(data: bytes) -> bytes:
     """One-shot zstd decompression via the ``zstandard`` backport, fail-closed.
@@ -437,6 +472,38 @@ def _read_collection_member(path: str) -> bytes:
         )
 
 
+def _stage_restore(backup_path: str, staged_path: Path) -> None:
+    payload = _read_collection_member(backup_path)
+    with staged_path.open("wb") as staged:
+        staged.write(payload)
+        staged.flush()
+        os.fsync(staged.fileno())
+    staged_path.chmod(0o600)
+
+    # Read the staged file in isolation. SQLite must never recover or create a
+    # journal for the candidate being checked.
+    uri = f"{staged_path.resolve().as_uri()}?mode=ro&immutable=1"
+    error = f"Backup {os.path.basename(backup_path)!r} does not contain a valid Anki collection"
+
+    def compare_casefolded(left: str, right: str) -> int:
+        left, right = left.casefold(), right.casefold()
+        return (left > right) - (left < right)
+
+    try:
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            # The wheel declares this collation. quick_check checks structure
+            # without verifying index order or UNIQUE constraints.
+            db.create_collation("unicase", compare_casefolded)
+            tables = db.execute(
+                "SELECT count(*) FROM sqlite_master "
+                "WHERE type = 'table' AND name IN ('col', 'notes', 'cards')"
+            ).fetchone()
+            if tables != (3,) or db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise ValueError(error)
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(error) from exc
+
+
 @dataclass
 class _UserState:
     """Per-user registry entry. ``col`` is None while the user has no open collection."""
@@ -577,7 +644,7 @@ class CollectionRegistry:
         async with state.lock:
             col = await self._ensure_open(state)
             try:
-                return await asyncio.to_thread(fn, col, *args, **kwargs)
+                return await _collection_worker(fn, col, *args, **kwargs)
             except Exception as exc:
                 if state.col is col and self._is_stale(col, exc):
                     # %r over the MESSAGE (not %s over exc): backend exception
@@ -594,7 +661,7 @@ class CollectionRegistry:
                         str(exc),
                     )
                     col = await self._recover_stale(state, col)
-                    return await asyncio.to_thread(fn, col, *args, **kwargs)
+                    return await _collection_worker(fn, col, *args, **kwargs)
                 raise
             finally:
                 state.last_used = time.time()
@@ -629,7 +696,7 @@ class CollectionRegistry:
     async def _recover_stale(self, state: _UserState, col: Collection) -> Collection:
         """Drop a stale handle and reopen. Caller holds state.lock."""
         try:
-            await asyncio.to_thread(col.close)  # no-op when db is already None
+            await _collection_worker(col.close)  # no-op when db is already None
         except Exception:
             logger.debug("Ignoring error while closing stale handle for %r", state.username, exc_info=True)
         state.col = None
@@ -660,7 +727,7 @@ class CollectionRegistry:
                 # Handle exists but is closed (e.g. closed behind our back); replace it.
                 state.col = None
                 try:
-                    await asyncio.to_thread(col.close)
+                    await _collection_worker(col.close)
                 except Exception:
                     logger.debug("Ignoring error closing detached handle for %r", state.username, exc_info=True)
 
@@ -686,6 +753,11 @@ class CollectionRegistry:
         async with self._registry_lock:
             evicted = self._evict_lru_locked(exclude=state)
 
+        return await _finish_before_cancel(asyncio.create_task(self._open_after_eviction(state, evicted)))
+
+    async def _open_after_eviction(
+        self, state: _UserState, evicted: List[Tuple[_UserState, Collection, asyncio.Event]]
+    ) -> Collection:
         for victim, old_col, ev in evicted:
             logger.info(
                 "Evicted least-recently-used collection for %r (max_open_collections=%d)",
@@ -693,7 +765,7 @@ class CollectionRegistry:
                 self.max_open_collections,
             )
             try:
-                await asyncio.to_thread(old_col.close)
+                await _collection_worker(old_col.close)
             except Exception:
                 logger.warning("Failed to close evicted collection for %r", victim.username, exc_info=True)
             finally:
@@ -702,7 +774,7 @@ class CollectionRegistry:
                         victim.closing = None
                 ev.set()
 
-        new_col = await asyncio.to_thread(Collection, self._collection_path(username))
+        new_col = await _collection_worker(Collection, self._collection_path(state.username))
 
         async with self._registry_lock:
             state.col = new_col
@@ -762,10 +834,17 @@ class CollectionRegistry:
                     state.col = None
                     state.closing = ev
                     victims.append((state, old_col, ev))
+        if not victims:
+            return []
+        return await _finish_before_cancel(asyncio.create_task(self._close_idle_victims(victims)))
+
+    async def _close_idle_victims(
+        self, victims: List[Tuple[_UserState, Collection, asyncio.Event]]
+    ) -> List[str]:
         closed: List[str] = []
         for state, old_col, ev in victims:
             try:
-                await asyncio.to_thread(old_col.close)
+                await _collection_worker(old_col.close)
                 closed.append(state.username)
                 logger.info(
                     "Closed idle collection for %r (idle >= %d minute(s))",
@@ -797,7 +876,7 @@ class CollectionRegistry:
         for state, old_col in pending:
             try:
                 async with state.lock:
-                    await asyncio.to_thread(old_col.close)
+                    await _collection_worker(old_col.close)
             except Exception:
                 logger.warning("Failed to close collection for %r during shutdown", state.username, exc_info=True)
         if pending:
@@ -820,9 +899,9 @@ class CollectionRegistry:
                     col = state.col
                     state.col = None
                     if detached_col is not None:
-                        await asyncio.to_thread(detached_col.close)
+                        await _collection_worker(detached_col.close)
                     if col is not None and col is not detached_col:
-                        await asyncio.to_thread(col.close)
+                        await _collection_worker(col.close)
             except Exception:
                 logger.warning("Failed to close collection for deleted user %r", username, exc_info=True)
         with self._ledgers_lock:
@@ -1151,10 +1230,9 @@ class CollectionRegistry:
         ``{"success": False, "error_type": "TimeoutError"}`` WITHOUT taking
         the user lock, backing up, or syncing. ``None`` (the default) waits
         indefinitely, as sync_collection/portal syncs always have. The bound
-        covers the semaphore acquire ONLY — the sync itself is never wrapped
-        in a timeout, because cancelling mid-``asyncio.to_thread`` would
-        release the user lock while the wheel thread keeps writing
-        (Collection is not thread-safe).
+        covers the semaphore acquire ONLY. If a backend call is already
+        running when the coroutine is cancelled, the user lock and sync slot
+        stay held until that call finishes.
         """
         _check_username(username)
         # Fail BEFORE any network call or directory creation when credentials
@@ -1203,17 +1281,17 @@ class CollectionRegistry:
                     # a worker thread because create_backup blocks until the
                     # backup lands, and it is safe here: we already hold the
                     # user lock, so no other collection access can interleave.
-                    await asyncio.to_thread(self._backup_locked, col, username, "pre-sync")
+                    await _collection_worker(self._backup_locked, col, username, "pre-sync")
 
                     step = "login"
                     if on_step is not None:
                         on_step("login")
-                    auth = await asyncio.to_thread(col.sync_login, ankiweb_email, ankiweb_password, endpoint)
+                    auth = await _collection_worker(col.sync_login, ankiweb_email, ankiweb_password, endpoint)
 
                     step = "sync"
                     if on_step is not None:
                         on_step("sync")
-                    out = await asyncio.to_thread(col.sync_collection, auth, True)
+                    out = await _collection_worker(col.sync_collection, auth, True)
 
                     # Follow validated AnkiWeb endpoint redirects only (#22).
                     if out.new_endpoint:
@@ -1252,7 +1330,7 @@ class CollectionRegistry:
                     if followup == "download":
                         if on_step is not None:
                             on_step("full-download")
-                        await asyncio.to_thread(
+                        await _collection_worker(
                             col.full_upload_or_download,
                             auth=auth,
                             server_usn=server_media_usn,
@@ -1267,7 +1345,7 @@ class CollectionRegistry:
                     elif followup == "upload":
                         if on_step is not None:
                             on_step("full-upload")
-                        await asyncio.to_thread(
+                        await _collection_worker(
                             col.full_upload_or_download,
                             auth=auth,
                             server_usn=None,
@@ -1331,12 +1409,11 @@ class CollectionRegistry:
         exact strings, so it can never carry a path component (traversal
         guard). Before anything is replaced a ``pre-restore`` snapshot is
         taken — a restore is itself reversible. The database is read out of
-        the .colpkg zip as a single member (never ``extractall``), the open
-        collection handle is detached and closed with drop_user's discipline
+        the .colpkg zip as a single member and checked in a staging directory.
+        The open collection handle is detached and closed with drop_user's discipline
         (detach under the registry lock, close while holding the user lock,
         so no other coroutine can touch the closing handle), and the bytes
-        replace ``collection.anki2`` atomically (mkstemp + fsync + chmod 0644
-        + ``os.replace``, mirroring UserStore's persistence pattern).
+        replace ``collection.anki2`` atomically (fsync + chmod 0600 + ``os.replace``).
         ``state.col`` stays ``None``, so the next ``run()`` reopens the
         restored file fresh. On success the per-user idempotency ledger is
         cleared (audit F-11): mutations committed after the snapshot was
@@ -1353,53 +1430,28 @@ class CollectionRegistry:
         async with state.lock:
             col = await self._ensure_open(state)
             state.last_used = time.time()
-            # (a) Read the database bytes out of the backup zip (no
-            # extractall) BEFORE the snapshot: the user lock is held across
-            # both steps, so nothing can prune in between, and the prune that
-            # runs inside _backup_locked ((b) below) can then never delete
-            # the file being restored from — its bytes are already in memory.
-            # At the retention cap the new snapshot itself evicts the OLDEST
-            # file, which is exactly the one a "restore the oldest snapshot"
-            # call is reading; reading first turns that race into a no-op.
             backup_path = os.path.join(self._backups_dir(username), filename)
-            payload = await asyncio.to_thread(_read_collection_member, backup_path)
-            # (b) Snapshot the CURRENT state: a restore must be reversible.
-            snapshot = await asyncio.to_thread(self._backup_locked, col, username, "pre-restore")
-            # (c) Detach + close the open handle (drop_user's pattern): the
-            # detach under the registry lock contains no await points, and we
-            # hold the user lock, so no other coroutine can observe or use the
-            # handle between the detach and the close.
-            async with self._registry_lock:
-                old_col = state.col
-                state.col = None
-            if old_col is not None:
-                try:
-                    await asyncio.to_thread(old_col.close)
-                except Exception:
-                    logger.warning("Failed to close collection for %r before restore", username, exc_info=True)
-            # (d) Remove stale WAL/SHM sidecar files (H-13) and swap the
-            # restored database into place atomically with owner-only 0o600 (#32).
             collection_path = self._collection_path(username)
-            for sidecar in (f"{collection_path}-wal", f"{collection_path}-shm"):
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(sidecar)
-            temp_fd, temp_path = tempfile.mkstemp(
-                dir=os.path.dirname(collection_path), prefix=".restore-", suffix=".tmp"
-            )
-            try:
-                with os.fdopen(temp_fd, "wb") as f:
-                    f.write(payload)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.chmod(temp_path, 0o600)
-                os.replace(temp_path, collection_path)
-            except Exception:
-                if os.path.exists(temp_path):
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(collection_path), prefix=".restore-") as staging:
+                staged_path = Path(staging) / "collection.anki2"
+                # Stage and check the target before the pre-restore snapshot.
+                # At the retention cap, that snapshot may prune the target.
+                await _collection_worker(_stage_restore, backup_path, staged_path)
+                snapshot = await _collection_worker(self._backup_locked, col, username, "pre-restore")
+                # Detach the handle while holding both locks, then close it
+                # while still holding the user lock.
+                async with self._registry_lock:
+                    old_col = state.col
+                    state.col = None
+                if old_col is not None:
                     try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
-                raise
+                        await _collection_worker(old_col.close)
+                    except Exception:
+                        logger.warning("Failed to close collection for %r before restore", username, exc_info=True)
+                for sidecar in (f"{collection_path}-wal", f"{collection_path}-shm"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(sidecar)
+                os.replace(staged_path, collection_path)
             logger.info(
                 "Restored collection for %r from %r (pre-restore snapshot: %r)",
                 username,
@@ -1413,5 +1465,5 @@ class CollectionRegistry:
             # accessor loads any on-disk ledger first, so records that
             # outlived a service restart are wiped too; the atomic save
             # runs on a worker thread under the ledger's own lock.
-            await self.ledger(username).clear()
+            await _finish_before_cancel(asyncio.create_task(self.ledger(username).clear()))
             return {"restored_from": filename, "pre_restore_snapshot": snapshot}
