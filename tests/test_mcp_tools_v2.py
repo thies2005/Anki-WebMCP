@@ -628,8 +628,9 @@ async def test_media_refuses_oversize_payload_and_download(env):
     reg, manager = env
     too_big = b"\x00" * (16 * 1024 * 1024 + 1)  # >16 MiB default MEDIA_MAX_BYTES
 
-    # Upload path: the store validation refuses anything over 4 MiB decoded
-    # BEFORE any mutation (same direct-call raise semantics as add_notes' gates).
+    # Upload path: the store validation refuses anything over MEDIA_MAX_BYTES
+    # (default 16 MiB) decoded BEFORE any mutation (same direct-call raise
+    # semantics as add_notes' gates).
     with pytest.raises(CollectionToolError, match="too large"):
         await media_tools.store_media_file(
             manager, reg, "quinn", "big.bin", base64.b64encode(too_big).decode("ascii")
@@ -652,6 +653,32 @@ async def test_media_refuses_oversize_payload_and_download(env):
         await media_tools.store_media_file(manager, reg, "quinn", "bad.bin", "!!!not-base64!!!")
     listing = await media_tools.list_media_files(reg, "quinn")
     assert "bad.bin" not in listing["files"]
+
+
+@pytest.mark.asyncio
+async def test_media_respects_media_max_bytes_env_override(env, monkeypatch):
+    from pydantic import ValidationError
+    from src.models import StoreMediaInput
+
+    reg, manager = env
+    monkeypatch.setenv("MEDIA_MAX_BYTES", "2048")
+
+    ok_payload = b"a" * 2048
+    stored = await media_tools.store_media_file(
+        manager, reg, "riley", "ok.bin", base64.b64encode(ok_payload).decode("ascii")
+    )
+    assert stored.success is True
+    fetched = await media_tools.get_media_file(reg, "riley", "ok.bin")
+    assert base64.b64decode(fetched["data_base64"]) == ok_payload
+
+    over_payload = b"b" * 2049
+    with pytest.raises(CollectionToolError, match="limit is 2048"):
+        await media_tools.store_media_file(
+            manager, reg, "riley", "over.bin", base64.b64encode(over_payload).decode("ascii")
+        )
+    # Encoded length well past 2048 bytes is rejected at the Pydantic layer too.
+    with pytest.raises(ValidationError, match="MEDIA_MAX_BYTES=2048"):
+        StoreMediaInput(filename="huge.bin", data_base64="A" * 5000)
 
 
 @pytest.mark.asyncio

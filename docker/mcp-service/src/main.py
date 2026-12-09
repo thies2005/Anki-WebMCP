@@ -1981,7 +1981,7 @@ def create_app(custom_settings: Optional[Settings] = None):
     @mcp.tool(
         description=(
             "Retrieve details and fields for multiple notes by ID in one call "
-            "(batch get_note, max 200 IDs). Returns the found notes in request "
+            "(batch get_note, max 500 IDs). Returns the found notes in request "
             "order — note_id, model_name, tags, and all fields — plus a missing "
             "list of IDs that are not in the collection."
         ),
@@ -2065,7 +2065,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if username is None:
             return _unauthorized_tool_response()
         try:
-            # Validate the full batch (non-empty, <=100 notes, field shapes) up front
+            # Validate the full batch (non-empty, <=250 notes, field shapes) up front
             parsed_input = AddNotesInput(notes=notes, idempotency_key=idempotency_key, allow_duplicates=allow_duplicates)
             res = await note_tools.add_notes(
                 tool_sync_manager, tool_registry, username,
@@ -2426,8 +2426,8 @@ def create_app(custom_settings: Optional[Settings] = None):
 
     # 24. store_media_file
     @mcp.tool(
-        description="Store a media file (standard base64, max 4 MiB decoded, single-segment "
-        "filename); returns the actual stored name."
+        description="Store a media file (standard base64, capped by MEDIA_MAX_BYTES, "
+        "default 16 MiB decoded, single-segment filename); returns the actual stored name."
         + LOCAL_UNTIL_SYNCED_SUFFIX,
         annotations=_NON_DESTRUCTIVE_WRITE_HINT,
     )
@@ -2447,7 +2447,7 @@ def create_app(custom_settings: Optional[Settings] = None):
 
     # 25. get_media_file
     @mcp.tool(
-        description="Read a media file back as base64 (files over 4 MiB are refused).",
+        description="Read a media file back as base64 (files over MEDIA_MAX_BYTES, default 16 MiB, are refused).",
         annotations=_READ_ONLY_HINT,
     )
     @_tool_guard

@@ -624,12 +624,25 @@ class CollectionRegistry:
     def _has_unsynced_local_changes(col: Collection) -> Tuple[bool, str]:
         """Detect unsynced local mutations before an automatic full download.
 
-        Guards every attribute access so minimal test doubles without ``db`` or
-        ``media`` continue to work cleanly.
+        Checks ``usn = -1`` across content and schema tables (notes, cards,
+        revlog, graves, decks, deck_config, notetypes, templates) rather than
+        relying on ``col.mod > col.ls``, because read-only operations such as
+        ``decks.select(...)`` bump ``col.mod`` and ``config.usn`` without any
+        real user mutation. Falls back to ``col.mod > col.ls`` only when ``db``
+        is absent (minimal test doubles).
         """
         db = getattr(col, "db", None)
         if db is not None and hasattr(db, "scalar"):
-            for table in ("notes", "cards", "revlog", "graves"):
+            for table in (
+                "notes",
+                "cards",
+                "revlog",
+                "graves",
+                "decks",
+                "deck_config",
+                "notetypes",
+                "templates",
+            ):
                 try:
                     dirty_count = db.scalar(f"SELECT COUNT(*) FROM {table} WHERE usn = -1")
                 except Exception:
@@ -643,19 +656,11 @@ class CollectionRegistry:
                     return True, "unsynced local media changes"
             except Exception:
                 pass
-        mod = getattr(col, "mod", None)
-        ls = getattr(col, "ls", None)
-        if ls is None and db is not None and hasattr(db, "first"):
-            try:
-                row = db.first("SELECT mod, ls FROM col")
-                if row and len(row) >= 2:
-                    if mod is None:
-                        mod = row[0]
-                    ls = row[1]
-            except Exception:
-                pass
-        if isinstance(mod, (int, float)) and isinstance(ls, (int, float)) and ls > 0 and mod > ls:
-            return True, "local collection modified after last sync"
+        if db is None:
+            mod = getattr(col, "mod", None)
+            ls = getattr(col, "ls", None)
+            if isinstance(mod, (int, float)) and isinstance(ls, (int, float)) and ls > 0 and mod > ls:
+                return True, "local collection modified after last sync"
         return False, ""
 
     @staticmethod

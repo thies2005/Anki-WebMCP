@@ -783,6 +783,88 @@ async def test_sync_user_full_sync_auto_downloads_when_clean_and_enforces_cooldo
 
 
 @pytest.mark.asyncio
+async def test_sync_user_full_sync_refuses_auto_download_when_local_dirty(make_registry, monkeypatch):
+    from anki.sync_pb2 import SyncCollectionResponse
+
+    monkeypatch.setenv("ANKI_SYNC_MISMATCH_POLICY", "download")
+    reg = make_registry()
+    fake = _FakeSyncCollection(
+        _sync_response(SyncCollectionResponse.ChangesRequired.FULL_SYNC, server_media_usn=42)
+    )
+
+    class _DirtyDB:
+        def scalar(self, sql):
+            return 2 if "FROM notes " in sql else 0
+
+    fake.db = _DirtyDB()
+
+    async def fake_ensure_open(state):
+        return fake
+
+    monkeypatch.setattr(reg, "_ensure_open", fake_ensure_open)
+
+    result = await reg.sync_user("alice", "user@example.com", "pw")
+    assert result["success"] is False
+    assert result["full_sync_required"] is True
+    assert result["auto_download_blocked_reason"] == "unsynced_local_changes"
+    assert "2 unsynced row(s) in notes" in result["unsynced_local_changes"]
+    assert fake.calls == [("login", "user@example.com", None), ("sync_collection", "")]
+
+
+@pytest.mark.asyncio
+async def test_sync_user_full_sync_enforces_24h_circuit_breaker(make_registry, monkeypatch):
+    from anki.sync_pb2 import SyncCollectionResponse
+
+    monkeypatch.setenv("ANKI_SYNC_MISMATCH_POLICY", "download")
+    monkeypatch.setenv("ANKI_FULL_DOWNLOAD_COOLDOWN_SECONDS", "0")
+    monkeypatch.setenv("ANKI_FULL_DOWNLOAD_MAX_PER_24H", "2")
+    reg = make_registry()
+    fake = _FakeSyncCollection(
+        _sync_response(SyncCollectionResponse.ChangesRequired.FULL_SYNC, server_media_usn=42)
+    )
+
+    async def fake_ensure_open(state):
+        return fake
+
+    monkeypatch.setattr(reg, "_ensure_open", fake_ensure_open)
+
+    for _ in range(2):
+        ok = await reg.sync_user("alice", "user@example.com", "pw")
+        assert ok["success"] is True, ok
+
+    blocked = await reg.sync_user("alice", "user@example.com", "pw")
+    assert blocked["success"] is False
+    assert blocked["full_sync_required"] is True
+    assert blocked["auto_download_blocked_reason"] == "circuit_breaker_24h"
+
+
+def test_has_unsynced_local_changes_ignores_deck_selection_and_detects_real_edits(tmp_path):
+    from anki.collection import Collection
+
+    col = Collection(str(tmp_path / "collection.anki2"))
+    try:
+        other = col.decks.id("OtherDeck")
+        # Simulate a cleanly synced collection.
+        col.db.execute("UPDATE col SET mod = 1000, ls = 1000")
+        for table in ("notes", "cards", "revlog", "graves", "decks", "deck_config", "notetypes", "templates", "config", "tags"):
+            col.db.execute(f"UPDATE {table} SET usn = 1")
+
+        # Selecting a different deck bumps col.mod and config.usn = -1 but is
+        # not a user content/schema mutation and must not block auto-download.
+        col.decks.select(other)
+        dirty, detail = CollectionRegistry._has_unsynced_local_changes(col)
+        assert dirty is False, detail
+
+        # Creating a real deck sets decks.usn = -1 and MUST be detected.
+        col.decks.id("BrandNewDeck")
+        dirty, detail = CollectionRegistry._has_unsynced_local_changes(col)
+        assert dirty is True
+        assert "decks" in detail
+    finally:
+        col.close()
+
+
+@pytest.mark.asyncio
 async def test_sync_user_full_sync_with_chosen_upload_direction(make_registry, monkeypatch):
     """FULL_SYNC + full_sync_direction='upload' runs the bulk upload instead
     of failing — mirroring the desktop client's user-picked direction."""
