@@ -99,7 +99,7 @@ async def search_notes(
     optionally projects each note down to the named fields.
     """
     # Clamp pagination bounds (direct calls bypass the pydantic input model).
-    limit = max(1, min(limit, 100))
+    limit = max(1, min(limit, 500))
     offset = max(0, offset)
 
     # Client-controlled values are logged %r (repr escapes newlines/control

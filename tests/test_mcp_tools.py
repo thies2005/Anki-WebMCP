@@ -71,10 +71,10 @@ async def test_search_notes_bounded_pagination(env):
     for i in range(3):
         await reg.run("alice", add_basic_note, f"question-{i}", f"answer-{i}")
 
-    # Request limit=200 should be clamped to 100
-    res = await note_tools.search_notes(reg, "alice", query="deck:Default", limit=200, offset=1)
+    # Request limit=600 should be clamped to 500
+    res = await note_tools.search_notes(reg, "alice", query="deck:Default", limit=600, offset=1)
     assert res["total_matches"] == 3
-    assert res["limit"] == 100  # Clamped to 100
+    assert res["limit"] == 500  # Clamped to 500
     assert res["offset"] == 1
     assert res["returned_count"] == 2
     first = res["notes"][0]
@@ -280,8 +280,8 @@ def test_get_notes_input_bounds():
     with pytest.raises(ValidationError):
         GetNotesInput(note_ids=[0])
     with pytest.raises(ValidationError):
-        GetNotesInput(note_ids=list(range(1, 202)))  # 201 IDs > 200 cap
-    assert len(GetNotesInput(note_ids=list(range(1, 201))).note_ids) == 200
+        GetNotesInput(note_ids=list(range(1, 502)))  # 501 IDs > 500 cap
+    assert len(GetNotesInput(note_ids=list(range(1, 501))).note_ids) == 500
 
 
 def test_search_notes_input_fields_validation():

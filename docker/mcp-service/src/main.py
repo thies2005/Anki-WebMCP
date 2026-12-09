@@ -57,6 +57,7 @@ from .models import (
     DeleteDeckInput,
     DeleteMediaInput,
     DeleteNoteTypeInput,
+    DECK_CONFIG_UPDATE_KEYS,
     DeleteNotesInput,
     FindAndReplaceInput,
     FindCardsInput,
@@ -1078,12 +1079,12 @@ def _sync_result_page(
   <p>AnkiWeb requires a full sync with a direction only you can choose.
   A snapshot of this service's collection was already taken; the losing
   side is overwritten wholesale, so pick deliberately.</p>
-  <form method="post" action="/portal/sync">
+  <form method="post" action="/portal/sync" data-confirm-message="Upload will overwrite AnkiWeb's collection with this service's copy. Continue?">
     <input type="hidden" name="csrf_token" value="{token}">
     <input type="hidden" name="full_sync_direction" value="upload">
     <button type="submit">Upload &mdash; overwrite AnkiWeb with this service's collection</button>
   </form>
-  <form method="post" action="/portal/sync">
+  <form method="post" action="/portal/sync" data-confirm-message="Download will overwrite this service's collection with AnkiWeb's copy. Continue?">
     <input type="hidden" name="csrf_token" value="{token}">
     <input type="hidden" name="full_sync_direction" value="download">
     <button type="submit">Download &mdash; overwrite this service's collection with AnkiWeb's</button>
@@ -1437,7 +1438,7 @@ def _archive_ledger_dir(data_dir: str, username: str, archive_path: Optional[str
 
 
 MCP_SESSION_ID_HEADER = "mcp-session-id"
-MCP_DEFAULT_MAX_SESSIONS_PER_USER = 4
+MCP_DEFAULT_MAX_SESSIONS_PER_USER = 16
 
 
 class BoundedSessionManager:
@@ -1907,7 +1908,7 @@ def create_app(custom_settings: Optional[Settings] = None):
                 tool_name,
                 ok=not failed,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                error=str(result.get("error", "")) if failed else None,
+                error=str(result.get("error") or result.get("message") or "") if failed else None,
             )
             return result
 
@@ -3752,6 +3753,7 @@ def create_app(custom_settings: Optional[Settings] = None):
                 "/", "Both AnkiWeb email and password are required.", kind="error", request=request
             )
         await run_in_threadpool(store.set_ankiweb_credentials, user.username, email, password)
+        tool_sync_manager.invalidate_pretool_ttl(user.username)
         await session_guard.drop_user_sessions(user.username)
         logger.info("Portal AnkiWeb credentials update for %r", user.username)
         return _redirect_with_flash("/", "AnkiWeb credentials saved.", kind="success", request=request)

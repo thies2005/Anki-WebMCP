@@ -38,6 +38,13 @@ def _env_bool(name: str, default: bool) -> bool:
     return os.getenv(name, str(default)).lower() in ("true", "1", "yes")
 
 
+def _env_choice(name: str, default: str, choices: Tuple[str, ...]) -> str:
+    value = os.getenv(name, default).strip().lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {list(choices)}, got: {value!r}")
+    return value
+
+
 def _is_placeholder(value: str) -> bool:
     return value.strip().lower().startswith(PLACEHOLDER_PREFIX)
 
@@ -66,13 +73,15 @@ class Settings:
     # transport must not float on the SDK wheel's defaults (10,000 sessions /
     # 1800s idle). Sized for this deployment's small user population, owner-
     # configurable via env; values <= 0 are refused at Settings construction.
-    mcp_max_sessions: int = field(default_factory=lambda: _env_int_min("MCP_MAX_SESSIONS", 16, 1))
-    mcp_session_idle_timeout: int = field(default_factory=lambda: _env_int_min("MCP_SESSION_IDLE_TIMEOUT", 300, 1))
-    mcp_max_body_bytes: int = field(default_factory=lambda: _env_int_min("MCP_MAX_BODY_BYTES", 8 * 1024 * 1024, 1024))
+    mcp_max_sessions: int = field(default_factory=lambda: _env_int_min("MCP_MAX_SESSIONS", 64, 1))
+    mcp_max_sessions_per_user: int = field(default_factory=lambda: _env_int_min("MCP_MAX_SESSIONS_PER_USER", 16, 1))
+    mcp_session_idle_timeout: int = field(default_factory=lambda: _env_int_min("MCP_SESSION_IDLE_TIMEOUT", 1800, 1))
+    mcp_max_body_bytes: int = field(default_factory=lambda: _env_int_min("MCP_MAX_BODY_BYTES", 24 * 1024 * 1024, 1024))
+    media_max_bytes: int = field(default_factory=lambda: _env_int_min("MEDIA_MAX_BYTES", 16 * 1024 * 1024, 1024))
     public_base_url: str = field(default_factory=lambda: _env_str("PUBLIC_BASE_URL", "").strip().rstrip("/"))
     allowed_hosts: str = field(default_factory=lambda: _env_str("ALLOWED_HOSTS", "").strip())
-    max_user_storage_mb: int = field(default_factory=lambda: _env_int_min("MAX_USER_STORAGE_MB", 512, 1))
-    max_user_media_files: int = field(default_factory=lambda: _env_int_min("MAX_USER_MEDIA_FILES", 5000, 1))
+    max_user_storage_mb: int = field(default_factory=lambda: _env_int_min("MAX_USER_STORAGE_MB", 2048, 1))
+    max_user_media_files: int = field(default_factory=lambda: _env_int_min("MAX_USER_MEDIA_FILES", 25000, 1))
     health_min_free_mb: int = field(default_factory=lambda: _env_int_min("HEALTH_MIN_FREE_MB", 100, 0))
     deleted_archive_retention_days: int = field(
         default_factory=lambda: _env_int_min("DELETED_ARCHIVE_RETENTION_DAYS", 30, 0)
@@ -91,6 +100,22 @@ class Settings:
     sync_before_tools: bool = field(default_factory=lambda: _env_bool("SYNC_BEFORE_TOOLS", True))
     sync_before_tools_ttl_seconds: int = field(
         default_factory=lambda: _env_int_min("SYNC_BEFORE_TOOLS_TTL_SECONDS", 1800, 0)
+    )
+    # Policy when AnkiWeb returns FULL_SYNC (schema/deck divergence) without an
+    # explicit full_sync_direction:
+    # - "download" (default): safely auto-download from AnkiWeb if and only if
+    #   the local collection has no unsynced local changes, after taking a
+    #   protected "pre-full-download" safety backup and checking the cooldown
+    #   and 24h circuit breaker.
+    # - "prompt": always refuse and require an explicit direction choice.
+    anki_sync_mismatch_policy: str = field(
+        default_factory=lambda: _env_choice("ANKI_SYNC_MISMATCH_POLICY", "download", ("download", "prompt"))
+    )
+    anki_full_download_cooldown_seconds: int = field(
+        default_factory=lambda: _env_int_min("ANKI_FULL_DOWNLOAD_COOLDOWN_SECONDS", 900, 0)
+    )
+    anki_full_download_max_per_24h: int = field(
+        default_factory=lambda: _env_int_min("ANKI_FULL_DOWNLOAD_MAX_PER_24H", 2, 0)
     )
     # Comma-separated list of proxy IPs whose X-Forwarded-For header uvicorn
     # may trust when deriving request.client.host (PROXY_HEADERS must name

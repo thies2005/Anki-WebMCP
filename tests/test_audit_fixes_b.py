@@ -293,7 +293,7 @@ def test_uvicorn_run_kwargs_carry_concurrency_limit(tmp_path):
         users_file=str(tmp_path / "users.json"),
     )
     kwargs = _uvicorn_run_kwargs(settings)
-    assert kwargs["limit_concurrency"] == UVICORN_LIMIT_CONCURRENCY == 32
+    assert kwargs["limit_concurrency"] == max(UVICORN_LIMIT_CONCURRENCY, 2 * settings.mcp_max_sessions) == 128
     assert kwargs["host"] == settings.mcp_host
     assert kwargs["port"] == settings.mcp_port
     assert kwargs["log_level"] == settings.log_level.lower()
@@ -756,8 +756,8 @@ def test_mcp_session_manager_reflects_env_driven_settings(tmp_path, monkeypatch)
 def test_mcp_session_manager_defaults_are_deployment_sized(tmp_path):
     app = create_app(_make_settings(tmp_path))
     manager = _mcp_session_manager(app)
-    assert manager.max_sessions == 16
-    assert manager.session_idle_timeout == 300
+    assert manager.max_sessions == 64
+    assert manager.session_idle_timeout == 1800
     assert manager.stateless is False
 
 

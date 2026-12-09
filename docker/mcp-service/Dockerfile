@@ -9,12 +9,12 @@ LABEL org.opencontainers.image.description="Headless multi-user Anki MCP server 
 
 WORKDIR /app
 
-# Install curl for healthchecks; tzdata so the documented TZ env var works for
-# non-UTC zones (created-at timestamps, log times). Upgrade OS packages to pick
-# up security patches (e.g. zlib1g).
+# Install tzdata so the documented TZ env var works for non-UTC zones
+# (created-at timestamps, log times). Upgrade OS packages to pick up security
+# patches (e.g. zlib1g). Healthchecks use Python's stdlib urllib instead of curl.
 RUN apt-get update && \
     apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends curl tzdata && \
+    apt-get install -y --no-install-recommends tzdata && \
     rm -rf /var/lib/apt/lists/*
 
 # Install hash-verified python dependencies
@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 # with password hashes, MCP tokens, and AnkiWeb credentials at rest).
 RUN useradd -m -u 1000 anki && \
     mkdir -p /data && \
-    chown -R anki:anki /app /data && \
+    chown -R anki:anki /data && \
     chmod 700 /data
 
 # Copy source code
@@ -40,6 +40,6 @@ VOLUME /data
 # The service boots in seconds (no GUI to start); /health returns 503 when the
 # users store is unreadable or the data dir is not writable.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -sf http://localhost:8000/health || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)" || exit 1
 
 CMD ["python", "-m", "src.main"]

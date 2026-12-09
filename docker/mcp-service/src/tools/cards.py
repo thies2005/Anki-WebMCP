@@ -118,7 +118,7 @@ async def find_cards(
 ) -> Dict[str, Any]:
     """Search cards in the collection with bounded pagination."""
     # Clamp pagination bounds (direct calls bypass the pydantic input model).
-    limit = max(1, min(limit, 100))
+    limit = max(1, min(limit, 500))
     offset = max(0, offset)
     logger.info("Executing find_cards for %r: query=%r, limit=%d, offset=%d", username, query, limit, offset)
 
@@ -352,7 +352,7 @@ async def get_review_queue(
     the deck it came from, so an empty queue is self-explaining instead of
     looking like the collection has no cards.
     """
-    limit = max(1, min(limit, 50))
+    limit = max(1, min(limit, 100))
     logger.info("Executing get_review_queue for %r: limit=%d, deck=%r", username, limit, deck)
 
     def _queue(col) -> Dict[str, Any]:

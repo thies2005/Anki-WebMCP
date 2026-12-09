@@ -44,7 +44,7 @@ def _stats_impl(col) -> Dict[str, Any]:
             "total_in_deck": tot_c,
         })
 
-    cutoff_ms = int(col.sched.day_cutoff) * 1000
+    cutoff_ms = (int(col.sched.day_cutoff) - 86400) * 1000
     reviewed_today = col.db.scalar("SELECT COUNT() FROM revlog WHERE id >= ?", cutoff_ms)
     return {
         "cards_reviewed_today": int(reviewed_today or 0),

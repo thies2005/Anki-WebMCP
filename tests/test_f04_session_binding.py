@@ -87,7 +87,7 @@ class _FakeSDK:
 def test_max_per_user_defaults_and_clamping(monkeypatch, tmp_path):
     store = UserStore(str(tmp_path / "u.json"))
     monkeypatch.delenv("MCP_MAX_SESSIONS_PER_USER", raising=False)
-    assert BoundedSessionManager(_FakeSDK(), store, "/mcp", 64).max_per_user == 4
+    assert BoundedSessionManager(_FakeSDK(), store, "/mcp", 64).max_per_user == 16
     monkeypatch.setenv("MCP_MAX_SESSIONS_PER_USER", "0")
     assert BoundedSessionManager(_FakeSDK(), store, "/mcp", 64).max_per_user == 1
     monkeypatch.setenv("MCP_MAX_SESSIONS_PER_USER", "-5")

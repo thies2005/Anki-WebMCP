@@ -57,6 +57,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import json
 import logging
 import os
 import re
@@ -77,6 +78,7 @@ from anki.sync import SyncAuth, SyncOutput
 from anki.sync_pb2 import SyncCollectionResponse
 
 from .ledger import MAX_ENTRIES as LEDGER_MAX_ENTRIES
+from .config import get_settings
 from .ledger import IdempotencyLedger
 from .logging_util import redact_string
 from .users import USERNAME_RE
@@ -273,6 +275,7 @@ logger = logging.getLogger("anki_mcp.collections")
 # list_backups() can report it without a sidecar index.
 BACKUP_REASONS = (
     "pre-sync",
+    "pre-full-download",
     "pre-delete-notes",
     "pre-change-note-type",
     "pre-find-and-replace",
@@ -581,6 +584,102 @@ class CollectionRegistry:
     def _ledger_path(self, username: str) -> str:
         _check_username(username)
         return os.path.join(self.data_dir, "ledgers", username, "ledger.json")
+
+    def _sync_state_path(self, username: str) -> str:
+        _check_username(username)
+        return os.path.join(self._user_root(username), "sync_state.json")
+
+    def _load_full_download_timestamps(self, username: str, now: float) -> List[float]:
+        """Return recent auto-full-download Unix timestamps within the last 24h."""
+        path = self._sync_state_path(username)
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except (FileNotFoundError, OSError, ValueError):
+            return []
+        stamps = raw.get("auto_full_downloads", []) if isinstance(raw, dict) else []
+        cutoff = now - 86400.0
+        return [float(ts) for ts in stamps if isinstance(ts, (int, float)) and float(ts) >= cutoff]
+
+    def _record_full_download_timestamp(self, username: str, now: float) -> None:
+        """Persist an auto-full-download timestamp atomically in sync_state.json."""
+        path = self._sync_state_path(username)
+        stamps = self._load_full_download_timestamps(username, now)
+        stamps.append(now)
+        parent = os.path.dirname(path)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=parent, prefix="sync_state_", suffix=".tmp")
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                json.dump({"auto_full_downloads": stamps}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
+
+    @staticmethod
+    def _has_unsynced_local_changes(col: Collection) -> Tuple[bool, str]:
+        """Detect unsynced local mutations before an automatic full download.
+
+        Guards every attribute access so minimal test doubles without ``db`` or
+        ``media`` continue to work cleanly.
+        """
+        db = getattr(col, "db", None)
+        if db is not None and hasattr(db, "scalar"):
+            for table in ("notes", "cards", "revlog", "graves"):
+                try:
+                    dirty_count = db.scalar(f"SELECT COUNT(*) FROM {table} WHERE usn = -1")
+                except Exception:
+                    continue
+                if dirty_count and int(dirty_count) > 0:
+                    return True, f"{int(dirty_count)} unsynced row(s) in {table}"
+        media = getattr(col, "media", None)
+        if media is not None and hasattr(media, "have_dirty"):
+            try:
+                if media.have_dirty():
+                    return True, "unsynced local media changes"
+            except Exception:
+                pass
+        mod = getattr(col, "mod", None)
+        ls = getattr(col, "ls", None)
+        if ls is None and db is not None and hasattr(db, "first"):
+            try:
+                row = db.first("SELECT mod, ls FROM col")
+                if row and len(row) >= 2:
+                    if mod is None:
+                        mod = row[0]
+                    ls = row[1]
+            except Exception:
+                pass
+        if isinstance(mod, (int, float)) and isinstance(ls, (int, float)) and ls > 0 and mod > ls:
+            return True, "local collection modified after last sync"
+        return False, ""
+
+    @staticmethod
+    def _finish_media_sync(col: Collection, auth: Any, timeout_seconds: float = 30.0) -> None:
+        """Start media sync after a full download and briefly wait for completion."""
+        if not hasattr(col, "sync_media"):
+            return
+        try:
+            col.sync_media(auth)
+        except Exception as exc:
+            logger.warning("Post-full-download media sync failed to start: %s", redact_string(str(exc)))
+            return
+        status_fn = getattr(col, "media_sync_status", None)
+        if status_fn is None:
+            return
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                st = status_fn()
+                if not getattr(st, "active", False):
+                    return
+            except Exception:
+                return
+            time.sleep(0.25)
 
     def user_media_stats(self, username: str) -> Tuple[int, int]:
         """Return ``(total_bytes, regular_file_count)`` in user's media dir, ignoring symlinks."""
@@ -1299,34 +1398,76 @@ class CollectionRegistry:
 
                     followup, server_media_usn = _plan_sync_followup(out)
                     user_chosen = False
+                    auto_downloaded = False
                     if followup == "error":
-                        # FULL_SYNC: the server demands a direction only the
-                        # account owner can pick (wrong choice = data loss on
-                        # one side). Without an explicit choice this is a
-                        # definitive refusal (ValueError, NOT SyncError):
-                        # nothing was transferred, so the handler below must
-                        # not classify it as ambiguous. With a choice, fall
-                        # through to the matching bulk transfer — mirroring
-                        # the desktop client, the download case carries the
-                        # handshake's server_media_usn.
+                        # FULL_SYNC: the server demands a direction. When no
+                        # explicit direction was passed, consult
+                        # ANKI_SYNC_MISMATCH_POLICY: "download" safely pulls
+                        # from AnkiWeb if local state is clean and within
+                        # cooldown/circuit-breaker limits; otherwise refuse and
+                        # require an explicit choice.
                         if full_sync_direction is None:
-                            return {
-                                "success": False,
-                                "error": (
-                                    "AnkiWeb requires a full sync with a user-chosen direction "
-                                    "(the desktop client's 'force full sync' option was used on this "
-                                    "account). Open the desktop client, run a full sync there to settle "
-                                    "the direction, then sync this service again — or retry with "
-                                    "full_sync_direction='upload' (replace AnkiWeb's copy with this "
-                                    "service's collection) or 'download' (replace this service's "
-                                    "collection with AnkiWeb's)."
-                                ),
-                                "error_type": "ValueError",
-                                "full_sync_required": True,
-                            }
-                        user_chosen = True
-                        followup = full_sync_direction
-                        server_media_usn = int(out.server_media_usn) if full_sync_direction == "download" else None
+                            settings = get_settings()
+                            blocked_reason: Optional[str] = None
+                            unsynced_detail: Optional[str] = None
+                            if settings.anki_sync_mismatch_policy != "download":
+                                blocked_reason = "policy_prompt"
+                            else:
+                                dirty, detail = await _collection_worker(self._has_unsynced_local_changes, col)
+                                if dirty:
+                                    blocked_reason = "unsynced_local_changes"
+                                    unsynced_detail = detail
+                                else:
+                                    now_ts = time.time()
+                                    recent_downloads = self._load_full_download_timestamps(username, now_ts)
+                                    if (
+                                        settings.anki_full_download_cooldown_seconds > 0
+                                        and recent_downloads
+                                        and (now_ts - max(recent_downloads)) < settings.anki_full_download_cooldown_seconds
+                                    ):
+                                        blocked_reason = "cooldown"
+                                    elif (
+                                        settings.anki_full_download_max_per_24h == 0
+                                        or len(recent_downloads) >= settings.anki_full_download_max_per_24h
+                                    ):
+                                        blocked_reason = "circuit_breaker_24h"
+                            if blocked_reason is not None:
+                                reason_note = ""
+                                if blocked_reason == "unsynced_local_changes":
+                                    reason_note = f" Auto-download was skipped to protect local changes ({unsynced_detail})."
+                                elif blocked_reason == "cooldown":
+                                    reason_note = " Auto-download cooldown is active."
+                                elif blocked_reason == "circuit_breaker_24h":
+                                    reason_note = " Auto-download 24h limit reached."
+                                refusal: Dict[str, Any] = {
+                                    "success": False,
+                                    "error": (
+                                        "AnkiWeb requires a full sync with a user-chosen direction "
+                                        "(the desktop client's 'force full sync' option was used on this "
+                                        "account)."
+                                        + reason_note
+                                        + " Open the desktop client, run a full sync there to settle "
+                                        "the direction, then sync this service again — or retry with "
+                                        "full_sync_direction='upload' (replace AnkiWeb's copy with this "
+                                        "service's collection) or 'download' (replace this service's "
+                                        "collection with AnkiWeb's)."
+                                    ),
+                                    "error_type": "ValueError",
+                                    "full_sync_required": True,
+                                    "auto_download_blocked_reason": blocked_reason,
+                                }
+                                if unsynced_detail:
+                                    refusal["unsynced_local_changes"] = unsynced_detail
+                                return refusal
+                            # Safe auto-download: take a protected safety snapshot first.
+                            await _collection_worker(self._backup_locked, col, username, "pre-full-download")
+                            auto_downloaded = True
+                            followup = "download"
+                            server_media_usn = int(out.server_media_usn)
+                        else:
+                            user_chosen = True
+                            followup = full_sync_direction
+                            server_media_usn = int(out.server_media_usn) if full_sync_direction == "download" else None
                     if followup == "download":
                         if on_step is not None:
                             on_step("full-download")
@@ -1336,10 +1477,21 @@ class CollectionRegistry:
                             server_usn=server_media_usn,
                             upload=False,
                         )
+                        if auto_downloaded:
+                            self._record_full_download_timestamp(username, time.time())
+                        # A full download replaces the local DB wholesale; clear
+                        # stale idempotency entries and pull media to stay in sync.
+                        await self.ledger(username).clear()
+                        await _collection_worker(self._finish_media_sync, col, auth)
+                        mode_note = (
+                            " with user-chosen direction"
+                            if user_chosen
+                            else (" automatically (ANKI_SYNC_MISMATCH_POLICY=download)" if auto_downloaded else "")
+                        )
                         output = (
                             "Full download from AnkiWeb completed "
                             f"(host {out.host_number})"
-                            + (" with user-chosen direction" if user_chosen else "")
+                            + mode_note
                             + "; collection and media pulled to this service."
                         )
                     elif followup == "upload":

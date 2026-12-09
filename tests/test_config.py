@@ -99,8 +99,10 @@ def test_mcp_session_knobs_have_deployment_sized_defaults(monkeypatch):
     for name in ("MCP_MAX_SESSIONS", "MCP_SESSION_IDLE_TIMEOUT"):
         monkeypatch.delenv(name, raising=False)
     settings = Settings()
-    assert settings.mcp_max_sessions == 16
-    assert settings.mcp_session_idle_timeout == 300
+    assert settings.mcp_max_sessions == 64
+    assert settings.mcp_session_idle_timeout == 1800
+    assert settings.media_max_bytes == 16 * 1024 * 1024
+    assert settings.anki_sync_mismatch_policy == "download"
 
 
 def test_mcp_session_knobs_read_env(monkeypatch):

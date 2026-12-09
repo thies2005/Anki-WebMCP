@@ -734,6 +734,7 @@ async def test_sync_user_full_upload_followup(make_registry, monkeypatch):
 async def test_sync_user_full_sync_direction_is_a_definitive_failure(make_registry, monkeypatch):
     from anki.sync_pb2 import SyncCollectionResponse
 
+    monkeypatch.setenv("ANKI_SYNC_MISMATCH_POLICY", "prompt")
     reg = make_registry()
     fake = _FakeSyncCollection(_sync_response(SyncCollectionResponse.ChangesRequired.FULL_SYNC))
 
@@ -748,8 +749,37 @@ async def test_sync_user_full_sync_direction_is_a_definitive_failure(make_regist
     assert "full sync" in result["error"].lower()
     assert result["error_type"] == "ValueError"
     assert result["full_sync_required"] is True  # portal/MCP render a direction choice off this
+    assert result["auto_download_blocked_reason"] == "policy_prompt"
     assert "outcome_unknown" not in result  # definitive refusal, not ambiguous
     assert fake.calls == [("login", "user@example.com", None), ("sync_collection", "")]  # no transfer
+
+
+@pytest.mark.asyncio
+async def test_sync_user_full_sync_auto_downloads_when_clean_and_enforces_cooldown(make_registry, monkeypatch):
+    from anki.sync_pb2 import SyncCollectionResponse
+
+    monkeypatch.setenv("ANKI_SYNC_MISMATCH_POLICY", "download")
+    monkeypatch.setenv("ANKI_FULL_DOWNLOAD_COOLDOWN_SECONDS", "900")
+    reg = make_registry()
+    fake = _FakeSyncCollection(
+        _sync_response(SyncCollectionResponse.ChangesRequired.FULL_SYNC, server_media_usn=42)
+    )
+
+    async def fake_ensure_open(state):
+        return fake
+
+    monkeypatch.setattr(reg, "_ensure_open", fake_ensure_open)
+
+    first = await reg.sync_user("alice", "user@example.com", "pw")
+    assert first["success"] is True, first
+    assert "automatically" in first["output"]
+    assert fake.calls[2] == ("full", "", 42, False)
+
+    # Immediate repeat within cooldown must refuse rather than loop full downloads.
+    second = await reg.sync_user("alice", "user@example.com", "pw")
+    assert second["success"] is False
+    assert second["full_sync_required"] is True
+    assert second["auto_download_blocked_reason"] == "cooldown"
 
 
 @pytest.mark.asyncio

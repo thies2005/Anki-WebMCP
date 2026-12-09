@@ -16,14 +16,19 @@ import os
 import stat
 from typing import Any, Dict, Optional
 
+from ..config import get_settings
 from ..errors import CollectionToolError
 from ..models import MutationResponse, SyncStatus, validate_media_filename
 from ..sync_manager import SyncManager
 
 logger = logging.getLogger("anki_mcp.tools.media")
 
-_MEDIA_MAX_BYTES = 4 * 1024 * 1024
 _FILENAME_MAX_CHARS = 255
+
+
+def _media_max_bytes() -> int:
+    """Return the configured per-file media byte cap (MEDIA_MAX_BYTES)."""
+    return get_settings().media_max_bytes
 
 
 def _validate_media_filename(filename: str) -> str:
@@ -51,9 +56,10 @@ def _decode_media_payload(data_base64: str) -> bytes:
         data = base64.b64decode(data_base64, validate=True)
     except ValueError as e:
         raise CollectionToolError(f"data_base64 is not valid base64: {e}") from e
-    if len(data) > _MEDIA_MAX_BYTES:
+    max_bytes = _media_max_bytes()
+    if len(data) > max_bytes:
         raise CollectionToolError(
-            f"Media payload is too large: {len(data)} bytes decoded (limit is {_MEDIA_MAX_BYTES})."
+            f"Media payload is too large: {len(data)} bytes decoded (limit is {max_bytes})."
         )
     return data
 
@@ -133,15 +139,16 @@ async def get_media_file(registry, username: str, filename: str) -> Dict[str, An
                 raise CollectionToolError(
                     f"Media file {filename!r} is not a regular file."
                 )
-            if st.st_size > _MEDIA_MAX_BYTES:
+            max_bytes = _media_max_bytes()
+            if st.st_size > max_bytes:
                 raise CollectionToolError(
                     f"Media file {filename!r} is too large to return ({st.st_size} bytes; "
-                    f"limit is {_MEDIA_MAX_BYTES})."
+                    f"limit is {max_bytes})."
                 )
-            data = f.read(_MEDIA_MAX_BYTES + 1)
-        if len(data) > _MEDIA_MAX_BYTES:
+            data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
             raise CollectionToolError(
-                f"Media file {filename!r} is too large to return (limit is {_MEDIA_MAX_BYTES} bytes)."
+                f"Media file {filename!r} is too large to return (limit is {max_bytes} bytes)."
             )
         return {
             "filename": filename,
@@ -154,7 +161,7 @@ async def get_media_file(registry, username: str, filename: str) -> Dict[str, An
 
 async def list_media_files(registry, username: str, limit: int = 200) -> Dict[str, Any]:
     """List the user's media filenames (sorted), capped at ``limit`` entries."""
-    limit = max(1, min(limit, 500))
+    limit = max(1, min(limit, 2000))
     logger.info("Executing list_media_files for %r: limit=%d", username, limit)
 
     def _list(col) -> Dict[str, Any]:

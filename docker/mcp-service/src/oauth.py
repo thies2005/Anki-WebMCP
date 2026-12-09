@@ -91,7 +91,7 @@ _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 # MCP spec's DCR path), so it must not grow persisted state without limit:
 # after MAX_CLIENTS records further registrations are refused, and per-record
 # fields are length-capped. Generous enough that a household never hits them.
-MAX_CLIENTS = 250
+MAX_CLIENTS = 1000
 MAX_CLIENT_NAME_CHARS = 128
 MAX_REDIRECT_URIS_PER_CLIENT = 8
 MAX_REDIRECT_URI_CHARS = 512
@@ -248,7 +248,7 @@ def _redirect_uri_allowed(uri: str) -> bool:
     Fragments, ASCII control characters, whitespace, and embedded userinfo
     (``user:pass@host``) are rejected outright.
     """
-    if not uri or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in uri):
+    if not uri or any(ord(c) < 32 or ord(c) == 127 or c.isspace() or c in ";," for c in uri):
         return False
     try:
         parsed = urlparse(uri)
@@ -257,6 +257,8 @@ def _redirect_uri_allowed(uri: str) -> bool:
     if not parsed.netloc or parsed.fragment:
         return False
     if parsed.username is not None or parsed.password is not None:
+        return False
+    if not _VALID_HOST_RE.match(parsed.netloc):
         return False
     if parsed.scheme == "https":
         return True

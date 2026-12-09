@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 import json
 import logging
 import os
+
+from .logging_util import redact_string
 import tempfile
 from typing import Any, Dict, List, Optional
 
@@ -32,11 +34,19 @@ MAX_ERROR_CHARS = 300
 
 
 def sanitize_error(message: Any) -> str:
-    """Control-char-stripped, length-capped error snippet for storage."""
-    text = str(message)
-    # Keep printable text only: map control chars (and DEL) to '?' so a
-    # multi-line/injection payload collapses into one inert line.
-    cleaned = "".join(ch if (ch >= " " and ch != "\x7f") else "?" for ch in text)
+    """Redacted, control-char-stripped, length-capped error snippet for storage."""
+    text = redact_string(str(message))
+    # Collapse line breaks and tabs into single spaces for readable one-line logs;
+    # map any other control chars (and DEL) to '?'.
+    parts = []
+    for ch in text:
+        if ch in ("\r", "\n", "\t"):
+            parts.append(" ")
+        elif ch >= " " and ch != "\x7f":
+            parts.append(ch)
+        else:
+            parts.append("?")
+    cleaned = " ".join("".join(parts).split())
     return cleaned[:MAX_ERROR_CHARS]
 
 
@@ -202,6 +212,8 @@ class ToolUsageLogger:
 
     async def recent(self, username: str, limit: int = 50) -> List[Dict[str, Any]]:
         """The most recent entries, newest first, as copies."""
+        if limit <= 0:
+            return []
         async with self._lock_for(username):
             entries = self._entries_for(username)
             return [dict(e) for e in reversed(entries[-limit:])]

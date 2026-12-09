@@ -232,6 +232,7 @@ class SyncManager:
         it with sync_before_tool's guarded check-and-set.
         """
         self._last_pretool_sync[username] = time.monotonic()
+        self._pretool_generations[username] = self._pretool_generations.get(username, 0) + 1
 
     def invalidate_pretool_ttl(self, username: str) -> None:
         """Forget the user's pre-tool TTL stamp and advance generation."""
@@ -400,7 +401,7 @@ class SyncManager:
                 "UNKNOWN. The idempotency key was NOT recorded. Verify the AnkiWeb state before "
                 "retrying with the same key."
             )
-        elif idempotency_key:
+        elif idempotency_key and not result.get("full_sync_required") and result.get("error_type") != "TimeoutError":
             try:
                 await ledger.record_failure(
                     idempotency_key,
@@ -419,6 +420,8 @@ class SyncManager:
             logger.error("Synchronization failed for %r: %s", username, err_msg)
         response: Dict[str, Any] = {
             "success": False,
+            "error": err_msg,
+            "error_type": result.get("error_type", "SyncError"),
             "sync_status": SyncStatus(pre_sync="ok", post_sync="failed", post_sync_error=err_msg).model_dump(),
             "message": f"Synchronization error: {err_msg}",
             "warnings": warnings,
@@ -429,6 +432,10 @@ class SyncManager:
             # Lets MCP clients (and the LLM driving them) retry with an
             # explicit full_sync_direction instead of a blind re-call.
             response["full_sync_required"] = True
+        if result.get("auto_download_blocked_reason"):
+            response["auto_download_blocked_reason"] = result["auto_download_blocked_reason"]
+        if result.get("unsynced_local_changes"):
+            response["unsynced_local_changes"] = result["unsynced_local_changes"]
         return response
 
     # -- mutation write-safety -----------------------------------------------------

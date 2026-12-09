@@ -3,6 +3,8 @@
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .config import get_settings
+
 
 _MAX_FIELDS_PER_NOTE = 50
 _MAX_FIELD_NAME_CHARS = 100
@@ -122,8 +124,8 @@ class AddNotesInput(BaseModel):
     def validate_notes(cls, v: List[NoteInput]) -> List[NoteInput]:
         if not v:
             raise ValueError("At least one note must be provided.")
-        if len(v) > 100:
-            raise ValueError("Batch note creation is limited to 100 notes per request.")
+        if len(v) > 250:
+            raise ValueError("Batch note creation is limited to 250 notes per request.")
         return v
 
 
@@ -143,7 +145,7 @@ class UpdateNoteFieldsInput(BaseModel):
 class SearchNotesInput(BaseModel):
     """Input parameters for search_notes tool."""
     query: str = Field(..., description="Anki search query string, e.g. 'deck:Default' or 'tag:vocab'")
-    limit: int = Field(50, ge=1, le=100, description="Max notes to return (1-100, default 50)")
+    limit: int = Field(50, ge=1, le=500, description="Max notes to return (1-500, default 50)")
     offset: int = Field(0, ge=0, description="Pagination offset index (default 0)")
     fields: Optional[List[str]] = Field(
         None,
@@ -372,12 +374,12 @@ class GetNotesInput(_IdListInput):
     requested note returns its full field set, so a batch response scales with
     content, and clients hit response-size limits long before 500 notes.
     """
-    note_ids: List[int] = Field(..., description="Note IDs to fetch (1-200 per request)")
+    note_ids: List[int] = Field(..., description="Note IDs to fetch (1-500 per request)")
 
     @field_validator("note_ids")
     @classmethod
     def validate_ids(cls, v: List[int]) -> List[int]:
-        return cls._validate_id_list(v, "note ID", max_ids=200)
+        return cls._validate_id_list(v, "note ID", max_ids=500)
 
 
 class RemoveTagsInput(_IdListInput):
@@ -424,10 +426,15 @@ class TemplateInput(BaseModel):
     front: str = Field(..., min_length=1, max_length=5000, description="Question template (qfmt), e.g. '{{Front}}'")
     back: str = Field(..., min_length=1, max_length=5000, description="Answer template (afmt), e.g. '{{FrontSide}}<hr id=answer>{{Back}}'")
 
-    @field_validator("name", "front", "back")
+    @field_validator("name")
     @classmethod
-    def no_control_chars(cls, v: str) -> str:
-        return _reject_control_chars(v, "Template parts")
+    def no_control_chars_name(cls, v: str) -> str:
+        return _reject_control_chars(v, "Template name")
+
+    @field_validator("front", "back")
+    @classmethod
+    def no_control_chars_body(cls, v: str) -> str:
+        return _reject_control_chars_keep_line_breaks(v, "Template body")
 
 
 class CreateNoteTypeInput(BaseModel):
@@ -680,12 +687,19 @@ class TemplateUpdateInput(BaseModel):
     front: Optional[str] = Field(None, min_length=1, max_length=5000, description="New question template (qfmt)")
     back: Optional[str] = Field(None, min_length=1, max_length=5000, description="New answer template (afmt)")
 
-    @field_validator("template", "new_name", "front", "back")
+    @field_validator("template", "new_name")
     @classmethod
-    def no_control_chars(cls, v: Optional[str]) -> Optional[str]:
+    def no_control_chars_name(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return v
-        return _reject_control_chars(v, "Template parts")
+        return _reject_control_chars(v, "Template name")
+
+    @field_validator("front", "back")
+    @classmethod
+    def no_control_chars_body(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _reject_control_chars_keep_line_breaks(v, "Template body")
 
 
 class UpdateNoteTypeInput(BaseModel):
@@ -909,7 +923,7 @@ class RestoreNoteTypeToStockInput(BaseModel):
 class FindCardsInput(BaseModel):
     """Input parameters for find_cards tool."""
     query: str = Field(..., description="Anki card search query, e.g. 'deck:Default' or 'is:due'")
-    limit: int = Field(50, ge=1, le=100, description="Max cards to return (1-100, default 50)")
+    limit: int = Field(50, ge=1, le=500, description="Max cards to return (1-500, default 50)")
     offset: int = Field(0, ge=0, description="Pagination offset index (default 0)")
 
 
@@ -974,7 +988,7 @@ class MoveCardsInput(_IdListInput):
 
 class ReviewQueueInput(BaseModel):
     """Input parameters for get_review_queue tool."""
-    limit: int = Field(10, ge=1, le=50, description="Max queued cards to fetch (1-50, default 10)")
+    limit: int = Field(10, ge=1, le=100, description="Max queued cards to fetch (1-100, default 10)")
     deck: Optional[str] = Field(
         None,
         max_length=255,
@@ -1082,22 +1096,31 @@ def validate_media_filename(name: str) -> str:
     """
     if "/" in name or "\\" in name:
         raise ValueError("Media filename must be a single path segment (no '/' or '\\').")
-    if name == "..":
-        raise ValueError("Media filename must not be '..'.")
+    if name in (".", ".."):
+        raise ValueError("Media filename must not be '.' or '..'.")
     return _reject_control_chars(name, "Media filename")
 
 
 class StoreMediaInput(BaseModel):
     """Input parameters for store_media_file tool."""
-    filename: str = Field(..., min_length=1, max_length=255, description="Media filename (single path segment, no '/' or '\\', not '..')")
-    # 4 MiB of decoded bytes need at most ceil(4194304/3)*4 = 5592408 base64
-    # chars; the cap bounds memory before any decoding happens.
-    data_base64: str = Field(..., min_length=1, max_length=5_600_000, description="File content, standard base64 (decodes to at most 4 MiB)")
+    filename: str = Field(..., min_length=1, max_length=255, description="Media filename (single path segment, no '/' or '\\', not '.' or '..')")
+    data_base64: str = Field(..., min_length=1, description="File content, standard base64 (capped by MEDIA_MAX_BYTES, default 16 MiB decoded)")
 
     @field_validator("filename")
     @classmethod
     def validate_filename(cls, v: str) -> str:
         return validate_media_filename(v)
+
+    @field_validator("data_base64")
+    @classmethod
+    def validate_data_base64_length(cls, v: str) -> str:
+        max_bytes = get_settings().media_max_bytes
+        max_b64_chars = ((max_bytes + 2) // 3) * 4 + 1024
+        if len(v) > max_b64_chars:
+            raise ValueError(
+                f"data_base64 exceeds maximum encoded length for MEDIA_MAX_BYTES={max_bytes} ({max_b64_chars} chars)."
+            )
+        return v
 
 
 class GetMediaInput(BaseModel):
@@ -1112,7 +1135,7 @@ class GetMediaInput(BaseModel):
 
 class ListMediaInput(BaseModel):
     """Input parameters for list_media_files tool."""
-    limit: int = Field(200, ge=1, le=500, description="Max filenames to return (1-500, default 200)")
+    limit: int = Field(200, ge=1, le=2000, description="Max filenames to return (1-2000, default 200)")
 
 
 class DeleteMediaInput(BaseModel):
