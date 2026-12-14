@@ -9,6 +9,8 @@
   --muted: #5c6270;
   --accent: #1d4ed8;
   --accent-hover: #1e40af;
+  --accent-btn: var(--accent);
+  --accent-btn-hover: var(--accent-hover);
   --accent-fg: #ffffff;
   --danger: #b00020;
   --danger-bg: #fdeeee;
@@ -38,6 +40,8 @@
     --muted: #9aa3b2;
     --accent: #3b82f6;
     --accent-hover: #60a5fa;
+    --accent-btn: #2563eb;
+    --accent-btn-hover: #1d4ed8;
     --accent-fg: #ffffff;
     --danger: #ff7b8a;
     --danger-bg: #2c151b;
@@ -86,7 +90,7 @@ main.auth-card {
 main.app {
   max-width: 56rem;
   margin: 0 auto;
-  padding: 1rem;
+  padding: 0 1rem 1rem;
 }
 
 a {
@@ -104,7 +108,8 @@ header.top {
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   padding: 0.75rem 1rem;
-  margin-bottom: 1rem;
+  max-width: 54rem;
+  margin: 1rem auto;
 }
 
 header.top .brand {
@@ -129,6 +134,12 @@ header.top nav a:hover {
   text-decoration: underline;
 }
 
+header.top nav a[aria-current="page"] {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.22rem;
+}
+
 header.top form {
   display: inline;
   margin: 0;
@@ -143,7 +154,7 @@ section {
   margin-bottom: 1rem;
 }
 
-h1 { font-size: 1.25rem; margin: 0 0 0.6rem; }
+h1 { font-size: 1.25rem; margin: 0 0 0.75rem; }
 h2 { font-size: 1.05rem; margin: 0 0 0.55rem; }
 h3 { font-size: 0.95rem; margin: 1rem 0 0.45rem; }
 
@@ -169,7 +180,7 @@ main.auth-card input {
   width: 100%;
 }
 
-input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible {
+input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -195,19 +206,24 @@ button {
   font-weight: 500;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-btn);
+  border-color: var(--accent-btn);
   color: var(--accent-fg);
 }
 
-button.primary:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+button.primary:hover:not(:disabled) {
+  background: var(--accent-btn-hover);
+  border-color: var(--accent-btn-hover);
 }
 
 button.danger {
@@ -420,13 +436,17 @@ pre.syncout, pre.snippet {
   background: var(--surface-2);
 }
 
-.decknode summary {
-  cursor: pointer;
+.decknode summary,
+.decknode .deckrow {
   display: flex;
   gap: 0.75rem;
   flex-wrap: wrap;
   align-items: baseline;
   list-style: none;
+}
+
+.decknode summary {
+  cursor: pointer;
 }
 
 .decknode summary::-webkit-details-marker {
@@ -463,6 +483,12 @@ pre.syncout, pre.snippet {
   font-size: 0.85rem;
   color: var(--ok);
   margin-left: 0.35rem;
+}
+
+.unsaved-badge {
+  font-size: 0.84rem;
+  color: var(--warn);
+  font-weight: 500;
 }
 
 .sr-only {
@@ -507,4 +533,27 @@ dialog::backdrop {
 
 .hidden {
   display: none !important;
+}
+
+@media (max-width: 640px) {
+  header.top {
+    margin: 0.5rem 0.5rem 0.75rem;
+  }
+
+  main.app {
+    padding: 0 0.5rem 0.75rem;
+  }
+
+  button,
+  input,
+  select,
+  header.top nav a {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .decknode .decknode {
+    margin-left: 0.55rem;
+  }
 }

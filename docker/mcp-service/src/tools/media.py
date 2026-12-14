@@ -5,9 +5,9 @@ Path safety: ``_validate_media_filename`` only accepts a SINGLE path segment
 joined onto the media directory can never escape it. File bytes are never
 logged — log lines carry filenames and sizes only.
 
-Size policy: uploads larger than 4 MiB decoded and downloads larger than
-4 MiB are refused (the MCP surface is not a bulk-transfer channel); the same
-cap bounds both memory copies of one payload.
+Size policy: uploads and downloads larger than ``MEDIA_MAX_BYTES`` (default
+16 MiB decoded) are refused (the MCP surface is not a bulk-transfer channel);
+the same cap bounds both memory copies of one payload.
 """
 
 import base64
@@ -24,6 +24,7 @@ from ..sync_manager import SyncManager
 logger = logging.getLogger("anki_mcp.tools.media")
 
 _FILENAME_MAX_CHARS = 255
+_FORBIDDEN_MEDIA_EXTENSIONS = frozenset({".html", ".htm", ".js", ".mjs"})
 
 
 def _media_max_bytes() -> int:
@@ -50,13 +51,28 @@ def _validate_media_filename(filename: str) -> str:
         raise CollectionToolError(str(e)) from e
 
 
+def _reject_active_media_extension(filename: str) -> None:
+    """Refuse active script/HTML media extensions to prevent stored XSS in card rendering."""
+    ext = os.path.splitext(filename.strip())[1].lower()
+    if ext in _FORBIDDEN_MEDIA_EXTENSIONS:
+        raise CollectionToolError(
+            f"Refusing media filename {filename!r}: active script/HTML extension {ext!r} is not allowed."
+        )
+
+
 def _decode_media_payload(data_base64: str) -> bytes:
-    """Decode and size-cap a base64 media payload."""
+    """Decode and size-cap a base64 media payload (with pre-decode length bound)."""
+    max_bytes = _media_max_bytes()
+    # Base64 encodes 3 bytes into 4 ASCII characters; bound before decoding to prevent OOM.
+    max_b64_len = ((max_bytes + 2) // 3) * 4 + 4
+    if len(data_base64) > max_b64_len:
+        raise CollectionToolError(
+            f"Media payload is too large: encoded payload exceeds limit for {max_bytes} bytes."
+        )
     try:
         data = base64.b64decode(data_base64, validate=True)
     except ValueError as e:
         raise CollectionToolError(f"data_base64 is not valid base64: {e}") from e
-    max_bytes = _media_max_bytes()
     if len(data) > max_bytes:
         raise CollectionToolError(
             f"Media payload is too large: {len(data)} bytes decoded (limit is {max_bytes})."
@@ -78,31 +94,39 @@ async def store_media_file(
     ``col.media.write_data``. Not destructive — no snapshot.
     """
     _validate_media_filename(filename)  # before the mutation: no I/O on bad input
+    _reject_active_media_extension(filename)
     data = _decode_media_payload(data_base64)
     logger.info("Executing store_media_file for %r: %r (%d bytes)", username, filename, len(data))
 
     def _store(col) -> Dict[str, Any]:
         media_dir = col.media.dir()
-        target_path = os.path.join(media_dir, filename)
-        if os.path.islink(target_path):
-            raise CollectionToolError(f"Refusing symlink media target {filename!r}.")
-        existing_size = 0
+        strip_illegal = getattr(col.media, "strip_illegal", None)
+        canonical_name = strip_illegal(filename) if callable(strip_illegal) else filename
+        _validate_media_filename(canonical_name)
+        _reject_active_media_extension(canonical_name)
+
+        target_path = os.path.join(media_dir, canonical_name)
+        if os.path.islink(target_path) or (
+            canonical_name != filename and os.path.islink(os.path.join(media_dir, filename))
+        ):
+            raise CollectionToolError(f"Refusing symlink media target {canonical_name!r}.")
+
+        # Always treat store_media_file as additive: col.media.write_data may
+        # suffix colliding filenames rather than overwriting, so quota checks
+        # must never assume an existing file will be replaced in place.
         is_new_file = True
-        if os.path.exists(target_path) and os.path.isfile(target_path):
-            is_new_file = False
-            existing_size = os.lstat(target_path).st_size
         _media_bytes, media_count = registry.user_media_stats(username)
         if is_new_file and media_count >= registry.max_user_media_files:
             raise CollectionToolError(
                 f"Per-user media file limit reached ({registry.max_user_media_files} files)."
             )
         total_storage = registry.user_storage_bytes(username)
-        projected = max(0, total_storage - existing_size) + len(data)
+        projected = total_storage + len(data)
         if projected > registry.max_user_storage_bytes:
             raise CollectionToolError(
                 f"Per-user storage quota exceeded ({projected} > {registry.max_user_storage_bytes} bytes)."
             )
-        actual_name = col.media.write_data(filename, data)
+        actual_name = col.media.write_data(canonical_name, data)
         return {"filename": actual_name}
 
     async def _mutation() -> Dict[str, Any]:
@@ -116,7 +140,7 @@ async def store_media_file(
 
 
 async def get_media_file(registry, username: str, filename: str) -> Dict[str, Any]:
-    """Read a media file back as base64 (files over 4 MiB are refused)."""
+    """Read a media file back as base64 (files over MEDIA_MAX_BYTES are refused)."""
     _validate_media_filename(filename)
     logger.info("Executing get_media_file for %r: %r", username, filename)
 

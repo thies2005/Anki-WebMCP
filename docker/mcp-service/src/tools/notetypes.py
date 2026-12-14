@@ -162,8 +162,9 @@ async def update_note_type(
             templates_changed = False
             for upd in template_updates:
                 template = by_name[upd.template]
-                if upd.new_name:
+                if upd.new_name and upd.new_name != template["name"]:
                     template["name"] = upd.new_name
+                    templates_changed = True
                 if upd.front is not None and upd.front != template["qfmt"]:
                     template["qfmt"] = upd.front
                     templates_changed = True
@@ -419,6 +420,11 @@ async def add_note_type_template(
     def _add(col) -> Dict[str, Any]:
         mm = col.models
         nt = _resolve_note_type(col, note_type)
+        if nt["type"] == MODEL_CLOZE:
+            raise CollectionToolError(
+                f"Cannot add a template to Cloze note type {note_type!r}: Cloze note types "
+                "support only a single template."
+            )
         names = [t["name"] for t in nt["tmpls"]]
         if template.name in names:
             raise CollectionToolError(
@@ -582,6 +588,22 @@ async def delete_note_type(
     the pre-delete snapshot apply.
     """
     if not confirm:
+        def _check_uses(col) -> int:
+            nt = col.models.by_name(name)
+            return col.models.use_count(nt) if nt is not None else 0
+
+        uses = await registry.run(username, _check_uses)
+        if uses:
+            logger.info("delete_note_type for %r refused before confirm: %d note(s) use %r", username, uses, name)
+            return MutationResponse(
+                success=False,
+                local_status="skipped",
+                sync_status=SyncStatus(),
+                error=(
+                    f"Cannot delete note type {name!r}: {uses} note(s) still use it. Change or "
+                    "delete those notes first (the use count must be 0)."
+                ),
+            )
         logger.info("delete_note_type for %r skipped: confirm=False", username)
         return MutationResponse(
             success=False,
@@ -681,7 +703,7 @@ async def restore_note_type_to_stock(
         # update_dict/remove/close clear it), so stale reads would serve the
         # pre-restore schema for the life of the open handle.
         mm._clear_cache()
-        fresh = mm.by_name(nt["name"])
+        fresh = mm.get(nt["id"])
         return {
             "name": name,
             "force_kind": force_kind,

@@ -9,6 +9,7 @@ import html
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -16,13 +17,14 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.types import ToolAnnotations
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, MutableHeaders
 from starlette.formparsers import MultiPartException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
@@ -120,12 +122,16 @@ from .webauth import (
 from .webflash import (
     FLASH_COOKIE_NAME,
     FLASH_TTL_SECONDS,
+    MAX_FLASH_MESSAGE_CHARS,
     issue_flash,
     verify_flash,
 )
 
 # Interval between idle-collection sweeps (brief: close idle collections every minute).
 COLLECTION_IDLE_SWEEP_SECONDS = 60.0
+
+# Per-user cooldown between repeated portal sync / test / backup actions (SEC-09).
+PORTAL_ACTION_COOLDOWN_SECONDS = 3.0
 
 # Newest snapshots shown in the portal's Version history table; older ones are
 # summarised in one muted "+N older" line (they stay downloadable on disk).
@@ -481,7 +487,7 @@ _APP_JS_BYTES = (_STATIC_DIR / "app.js").read_bytes()
 _PAGE_CSS = ""
 _APP_CSS = ""
 
-_CONFIRM_DIALOG_HTML = """<dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
+_CONFIRM_DIALOG_HTML = """<dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message">
   <h2 id="confirm-dialog-title">Confirm action</h2>
   <p id="confirm-dialog-message"></p>
   <div class="btn-row">
@@ -491,10 +497,17 @@ _CONFIRM_DIALOG_HTML = """<dialog id="confirm-dialog" closedby="any" aria-labell
 </dialog>"""
 
 
-def _page(title: str, body: str, css: str = _PAGE_CSS, main_class: str = "") -> str:
+def _page(
+    title: str,
+    body: str,
+    css: str = _PAGE_CSS,
+    main_class: str = "",
+    header_html: str = "",
+) -> str:
     body_class = ' class="centered-page"' if not main_class else ""
     main_cls = main_class or "auth-card"
     dialog_html = _CONFIRM_DIALOG_HTML if main_class == "app" else ""
+    outer_header = f"{header_html}\n" if header_html else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -506,7 +519,7 @@ def _page(title: str, body: str, css: str = _PAGE_CSS, main_class: str = "") -> 
 <script src="/static/app.js" defer></script>
 </head>
 <body{body_class}>
-<main class="{html.escape(main_cls)}">
+{outer_header}<main class="{html.escape(main_cls)}">
 {body}
 </main>
 {dialog_html}
@@ -547,7 +560,7 @@ def _login_page(
   <input id="username" name="username" autocomplete="username" autofocus required>
   <label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" required>
-  <button type="submit">Sign in</button>
+  <button type="submit" class="primary">Sign in</button>
 </form>
 {error_html}""",
     )
@@ -590,15 +603,19 @@ def _mask_email(email: str) -> str:
     return f"{local[:1]}***@{domain}"
 
 
-def _app_header(user: User, csrf_token: str) -> str:
+def _app_header(user: User, csrf_token: str, *, active_path: str = "") -> str:
     """Shared portal/admin header: brand, identity, portal/admin links, logout."""
-    admin_link = '<a href="/admin">Admin</a>' if user.role == "admin" else ""
+    def _nav_link(href: str, label: str) -> str:
+        current = ' aria-current="page"' if active_path == href else ""
+        return f'<a href="{href}"{current}>{label}</a>'
+
+    admin_link = _nav_link("/admin", "Admin") if user.role == "admin" else ""
     return f"""<header class="top">
   <span class="brand">Anki MCP</span>
-  <nav>
+  <nav aria-label="Primary">
     <span>Logged in as <strong>{html.escape(user.username)}</strong></span>
-    <a href="/">Portal</a>
-    <a href="/portal/tools">Tools</a>
+    {_nav_link("/", "Portal")}
+    {_nav_link("/portal/tools", "Tools")}
     {admin_link}
     <form method="post" action="/logout">
       <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
@@ -771,10 +788,12 @@ def _deck_section(stats: Optional[Dict[str, Any]]) -> str:
     else:
         tree = '<p class="muted">No decks yet.</p>'
     due = stats["due"]
+    empty_filter = '<p id="deck-filter-empty" class="muted hidden">No matching decks.</p>' if toolbar else ""
     return f"""<section>
   <h2>Decks</h2>
   {toolbar}
   {tree}
+  {empty_filter}
   <p class="muted">Due now: {due['new']} new, {due['learn']} learning, {due['review']} review.</p>
 </section>"""
 
@@ -814,9 +833,9 @@ def _backup_section(
             f"<td><code>{html.escape(str(entry['reason']))}</code></td>"
             f"<td>{_human_size(int(entry['size_bytes']))}</td>"
             '<td><a href="/portal/backup/confirm?file='
-            f'{html.escape(str(entry["filename"]))}">Restore</a> &middot; '
+            f'{html.escape(quote(str(entry["filename"]), safe=""))}">Restore</a> &middot; '
             '<a href="/portal/backup/download?file='
-            f'{html.escape(str(entry["filename"]))}">Download</a></td></tr>'
+            f'{html.escape(quote(str(entry["filename"]), safe=""))}">Download</a></td></tr>'
             for entry in visible
         )
         older = len(backups) - len(visible)
@@ -844,7 +863,7 @@ def _backup_section(
   <p>A snapshot is taken before every sync and destructive change. Restoring
   replaces the current collection &mdash; the replaced state is kept
   automatically as a pre-restore snapshot. Snapshots exclude media files.</p>
-  <form method="post" action="/portal/backup/create">
+  <form method="post" action="/portal/backup/create" data-pending-label="Backing up...">
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <button type="submit">Back up now</button>
   </form>
@@ -862,9 +881,8 @@ def _backup_confirm_page(user: User, csrf_token: str, entry: Dict[str, Any]) -> 
     filename = str(entry["filename"])
     return _page(
         "Anki MCP - Restore snapshot",
-        f"""{_app_header(user, csrf_token)}
-<section>
-  <h2>Restore snapshot</h2>
+        f"""<section>
+  <h1>Restore snapshot</h1>
   <p>You are about to restore <code>{html.escape(filename)}</code></p>
   <div class="tablewrap"><table>
     <thead><tr><th>When</th><th>Reason</th><th>Size</th></tr></thead>
@@ -879,15 +897,16 @@ def _backup_confirm_page(user: User, csrf_token: str, entry: Dict[str, Any]) -> 
   so this restore is itself reversible.</p>
   <p>After restoring, the next AnkiWeb sync reconciles the differences with
   AnkiWeb &mdash; review the changes before syncing.</p>
-  <form method="post" action="/portal/backup/restore">
+  <form method="post" action="/portal/backup/restore" data-pending-label="Restoring...">
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <input type="hidden" name="file" value="{html.escape(filename)}">
-    <button type="submit">Restore this snapshot</button>
+    <button type="submit" class="danger">Restore this snapshot</button>
   </form>
   <p><a href="/">Back to portal</a></p>
 </section>""",
         css=_APP_CSS,
         main_class="app",
+        header_html=_app_header(user, csrf_token),
     )
 
 
@@ -920,7 +939,7 @@ def _portal_page(
     if user.ankiweb_email:
         disconnect_controls = f"""
   <div class="btn-row">
-    <form method="post" action="/portal/credentials/test">
+    <form method="post" action="/portal/credentials/test" data-pending-label="Testing...">
       <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
       <button type="submit">Test connection</button>
     </form>
@@ -970,7 +989,7 @@ def _portal_page(
         '}'
     )
 
-    body = f"""{_app_header(user, csrf_token)}
+    body = f"""<h1>Account portal</h1>
 {_flash_html(flash)}
 <section>
   <h2>MCP token</h2>
@@ -1026,15 +1045,15 @@ def _portal_page(
 </section>
 <section>
   <h2>Account password</h2>
-  <p>Change your web portal sign-in password (minimum 8 characters). Active sessions in other browsers will be signed out.</p>
+  <p>Change your web portal sign-in password (minimum {MIN_PASSWORD_LENGTH} characters). Active sessions in other browsers will be signed out.</p>
   <form method="post" action="/portal/password">
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <label for="pw-current">Current password</label>
     <input id="pw-current" name="current_password" type="password" autocomplete="current-password" required>
     <label for="pw-new">New password</label>
-    <input id="pw-new" name="new_password" type="password" autocomplete="new-password" minlength="8" required>
+    <input id="pw-new" name="new_password" type="password" autocomplete="new-password" minlength="{MIN_PASSWORD_LENGTH}" required>
     <label for="pw-confirm">Confirm new password</label>
-    <input id="pw-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required>
+    <input id="pw-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="{MIN_PASSWORD_LENGTH}" required>
     <div class="btn-row">
       <button type="submit">Update password</button>
     </div>
@@ -1043,19 +1062,19 @@ def _portal_page(
 <section>
   <h2>Synchronize</h2>
   <p>Backs up this account's collection locally, then syncs it with AnkiWeb.</p>
-  <form method="post" action="/portal/sync">
+  <form method="post" action="/portal/sync" data-pending-label="Syncing...">
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <button type="submit" class="primary">Sync now</button>
   </form>
 </section>"""
-    return _page("Anki MCP - Portal", body, css=_APP_CSS, main_class="app")
+    return _page("Anki MCP - Portal", body, css=_APP_CSS, main_class="app", header_html=_app_header(user, csrf_token, active_path="/"))
 
 
 def _sync_result_page(
     result: Dict[str, Any], csrf_token: str, user: Optional[User] = None
 ) -> str:
     """Render the sync_user result dict on a dedicated page."""
-    header = f"{_app_header(user, csrf_token)}\n" if user is not None else ""
+    header = _app_header(user, csrf_token) if user is not None else ""
     if result.get("success"):
         detail = (
             '<p class="ok">Sync succeeded.</p>'
@@ -1079,22 +1098,23 @@ def _sync_result_page(
   <p>AnkiWeb requires a full sync with a direction only you can choose.
   A snapshot of this service's collection was already taken; the losing
   side is overwritten wholesale, so pick deliberately.</p>
-  <form method="post" action="/portal/sync" data-confirm-message="Upload will overwrite AnkiWeb's collection with this service's copy. Continue?">
+  <form method="post" action="/portal/sync" data-pending-label="Uploading..." data-confirm-message="Upload will overwrite AnkiWeb's collection with this service's copy. Continue?">
     <input type="hidden" name="csrf_token" value="{token}">
     <input type="hidden" name="full_sync_direction" value="upload">
-    <button type="submit">Upload &mdash; overwrite AnkiWeb with this service's collection</button>
+    <button type="submit" class="danger">Upload &mdash; overwrite AnkiWeb with this service's collection</button>
   </form>
-  <form method="post" action="/portal/sync" data-confirm-message="Download will overwrite this service's collection with AnkiWeb's copy. Continue?">
+  <form method="post" action="/portal/sync" data-pending-label="Downloading..." data-confirm-message="Download will overwrite this service's collection with AnkiWeb's copy. Continue?">
     <input type="hidden" name="csrf_token" value="{token}">
     <input type="hidden" name="full_sync_direction" value="download">
-    <button type="submit">Download &mdash; overwrite this service's collection with AnkiWeb's</button>
+    <button type="submit" class="danger">Download &mdash; overwrite this service's collection with AnkiWeb's</button>
   </form>
 </section>"""
     return _page(
         "Anki MCP - Sync result",
-        f"{header}<section><h1>Sync result</h1>\n{detail}\n<p><a href=\"/\">Back to portal</a></p></section>",
+        f"<section><h1>Sync result</h1>\n{detail}\n<p><a href=\"/\">Back to portal</a></p></section>",
         css=_APP_CSS,
         main_class="app",
+        header_html=header,
     )
 
 
@@ -1119,7 +1139,7 @@ def _admin_page(
     for account in sorted(accounts, key=lambda a: a.username):
         name = html.escape(account.username)
         created = (
-            time.strftime("%Y-%m-%d", time.localtime(account.created_at))
+            time.strftime("%Y-%m-%d", time.gmtime(account.created_at))
             if account.created_at > 0
             else "&mdash;"
         )
@@ -1151,7 +1171,7 @@ def _admin_page(
                   data-confirm-title="Delete user account"
                   data-confirm-message="Archive {name}'s data directory under deleted/ and remove the account?"
                   data-confirm-cta="Delete user">{hidden.format(name=name)}
-      <input name="confirm_username" placeholder="type username to confirm" aria-label="Confirm delete of {name}">
+      <input name="confirm_username" placeholder="type username to confirm" required aria-label="Confirm delete of {name}">
       <button type="submit" class="danger small">Delete</button>
     </form>""",
         }
@@ -1172,6 +1192,13 @@ def _admin_page(
     )
     next_maint = "false" if maintenance_mode else "true"
     maint_cta = "Disable maintenance mode" if maintenance_mode else "Enable maintenance mode"
+    maint_confirm = (
+        ""
+        if maintenance_mode
+        else ' data-confirm-title="Enable maintenance mode"'
+        ' data-confirm-message="Pause all MCP writes and AnkiWeb syncs for every user until disabled?"'
+        ' data-confirm-cta="Enable maintenance mode"'
+    )
     policy_banner = (
         '<div class="flash error" role="alert"><strong>Global tool_policy.json is corrupt or unreadable</strong> '
         "&mdash; failing closed (all MCP tools are currently denied). Review and click "
@@ -1179,7 +1206,7 @@ def _admin_page(
         if policy_corrupt
         else ""
     )
-    body = f"""{_app_header(user, csrf_token)}
+    body = f"""<h1>Admin console</h1>
 {_flash_html(flash)}
 {policy_banner}
 <section>
@@ -1189,7 +1216,7 @@ def _admin_page(
     <div class="stat-card"><div class="stat-label">Active /mcp sessions</div><div class="stat-value">{int(active_sessions)}</div></div>
     <div class="stat-card"><div class="stat-label">Writes &amp; syncs</div><div class="stat-value">{maint_chip}</div></div>
   </div>
-  <form method="post" action="/admin/maintenance" class="btn-row">
+  <form method="post" action="/admin/maintenance" class="btn-row"{maint_confirm}>
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <input type="hidden" name="enabled" value="{next_maint}">
     <button type="submit">{maint_cta}</button>
@@ -1200,7 +1227,7 @@ def _admin_page(
   <form method="post" action="/admin/create-user">
     <input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">
     <label for="new-username">Username</label>
-    <input id="new-username" name="username" required pattern="[a-z0-9_-]{{1,32}}">
+    <input id="new-username" name="username" required pattern="[a-z0-9_-]{{1,32}}" title="1-32 lowercase letters, digits, underscores, or hyphens">
     <label for="new-password">Password</label>
     <input id="new-password" name="password" type="password" minlength="{MIN_PASSWORD_LENGTH}" required>
     <label for="new-role">Role</label>
@@ -1224,9 +1251,9 @@ def _admin_page(
   overridden: users may add their own rules on their Tools page, but nothing can re-enable a
   tool matched here. Same grammar as user rules &mdash; exact tool name or trailing-* prefix.</p>
   {_tool_rules_form('/admin/tool-rules', csrf_token, global_patterns, 'Save global rules', include_presets=True)}
-  {_tool_reference_html(global_patterns, [], interactive=True)}
+  {_tool_reference_html(global_patterns, [], interactive=True, is_admin=True)}
 </section>"""
-    return _page("Anki MCP - Admin", body, css=_APP_CSS, main_class="app")
+    return _page("Anki MCP - Admin", body, css=_APP_CSS, main_class="app", header_html=_app_header(user, csrf_token, active_path="/admin"))
 
 
 def _tool_rules_form(
@@ -1252,28 +1279,42 @@ def _tool_rules_form(
   <label for="patterns">One rule per line &mdash; an exact tool name (sync_collection) or a trailing-* prefix (delete_*)</label>
   {presets}
   <textarea id="patterns" name="patterns" rows="4" spellcheck="false">{html.escape(chr(10).join(patterns))}</textarea>
-  <div class="btn-row"><button type="submit" class="primary">{html.escape(button_label)}</button></div>
+  <div class="btn-row"><button type="submit" class="primary">{html.escape(button_label)}</button><span id="patterns-dirty" class="unsaved-badge hidden" role="status" aria-live="polite">Unsaved changes</span></div>
 </form>"""
 
 
 def _tool_reference_html(
-    global_patterns: List[str], user_patterns: List[str], *, interactive: bool = False
+    global_patterns: List[str],
+    user_patterns: List[str],
+    *,
+    interactive: bool = False,
+    is_admin: bool = False,
 ) -> str:
     """Grouped per-tool status table (used by both the Tools page and admin)."""
     sections = []
     action_header = "<th>Toggle</th>" if interactive else ""
     for group, names in TOOL_REFERENCE_GROUPS:
-        rows = "".join(
-            f'<tr><td><code>{html.escape(n)}</code></td>'
-            f"<td>{_tool_status_chip(n, global_patterns, user_patterns)}</td>"
-            + (
-                f'<td><button type="button" class="small" data-tool-toggle="{html.escape(n)}" aria-pressed="false">Stage disable</button></td>'
-                if interactive
-                else ""
+        row_parts = []
+        for n in names:
+            action_cell = ""
+            if interactive:
+                if not is_admin and matching_rule(n, global_patterns) is not None:
+                    action_cell = (
+                        '<td><button type="button" class="small" disabled '
+                        'title="Disabled globally by admin">Locked</button></td>'
+                    )
+                else:
+                    action_cell = (
+                        f'<td><button type="button" class="small" '
+                        f'data-tool-toggle="{html.escape(n)}" aria-pressed="false">'
+                        "Stage disable</button></td>"
+                    )
+            row_parts.append(
+                f"<tr><td><code>{html.escape(n)}</code></td>"
+                f"<td>{_tool_status_chip(n, global_patterns, user_patterns)}</td>"
+                f"{action_cell}</tr>"
             )
-            + "</tr>"
-            for n in names
-        )
+        rows = "".join(row_parts)
         sections.append(
             f'<h3>{html.escape(group)}</h3>'
             f'<div class="tablewrap"><table><thead><tr><th>Tool</th><th>Status</th>{action_header}</tr></thead>'
@@ -1311,7 +1352,7 @@ def _tools_page(
         if global_patterns
         else "No global rules are currently set by the server admin."
     )
-    body = f"""{_app_header(user, csrf_token)}
+    body = f"""<h1>MCP tools</h1>
 {_flash_html(flash)}
 <section>
   <h2>Tool activity</h2>
@@ -1331,7 +1372,7 @@ def _tools_page(
   <p class="muted">{global_note}</p>
   {_tool_reference_html(global_patterns, user.disabled_tool_patterns, interactive=True)}
 </section>"""
-    return _page("Anki MCP - Tools", body, css=_APP_CSS, main_class="app")
+    return _page("Anki MCP - Tools", body, css=_APP_CSS, main_class="app", header_html=_app_header(user, csrf_token, active_path="/portal/tools"))
 
 
 def _deleted_archive_dir(data_dir: str, username: str) -> str:
@@ -3268,7 +3309,11 @@ def create_app(custom_settings: Optional[Settings] = None):
     def _build_transport_security() -> TransportSecuritySettings:
         allowed_hosts: List[str] = []
         allowed_origins: List[str] = []
-        pub_url = settings.public_base_url.strip() or os.environ.get("PUBLIC_BASE_URL", "").strip()
+        pub_url = (
+            settings.public_base_url.strip()
+            if custom_settings is not None
+            else (settings.public_base_url.strip() or os.environ.get("PUBLIC_BASE_URL", "").strip())
+        )
         if pub_url:
             parsed_pub = urlparse(pub_url)
             if parsed_pub.netloc:
@@ -3479,9 +3524,14 @@ def create_app(custom_settings: Optional[Settings] = None):
 
     def _clear_flash(response: Response, request: Optional[Request] = None) -> None:
         cookie_path = (request.url.path or "/") if request is not None else "/"
+        is_secure = _is_secure_request(request)
         response.delete_cookie(
-            FLASH_COOKIE_NAME, path=cookie_path, secure=_is_secure_request(request)
+            FLASH_COOKIE_NAME, path=cookie_path, secure=is_secure
         )
+        if cookie_path != "/":
+            response.delete_cookie(
+                FLASH_COOKIE_NAME, path="/", secure=is_secure
+            )
 
     def _redirect_with_flash(
         url: str,
@@ -3512,6 +3562,8 @@ def create_app(custom_settings: Optional[Settings] = None):
                 now + FLASH_TTL_SECONDS,
             )
             cookie_message = ref
+        elif len(cookie_message) > MAX_FLASH_MESSAGE_CHARS:
+            cookie_message = cookie_message[: MAX_FLASH_MESSAGE_CHARS - 1] + "…"
         cookie_path = url.split("?")[0] or "/"
         response = RedirectResponse(url, status_code=303)
         response.set_cookie(
@@ -3528,6 +3580,33 @@ def create_app(custom_settings: Optional[Settings] = None):
     def _bad_request(message: str, back_href: str = "/admin", back_label: str = "Back to admin") -> HTMLResponse:
         return HTMLResponse(_message_page(message, back_href, back_label), status_code=400)
 
+    _action_cooldowns: Dict[Tuple[str, str], float] = {}
+    try:
+        _action_cooldown_seconds = float(
+            os.environ.get("PORTAL_ACTION_COOLDOWN_SECONDS", str(PORTAL_ACTION_COOLDOWN_SECONDS))
+        )
+    except ValueError:
+        _action_cooldown_seconds = PORTAL_ACTION_COOLDOWN_SECONDS
+
+    def _check_action_cooldown(username: str, action: str) -> Optional[int]:
+        """Per-user cooldown for expensive portal actions (SEC-09)."""
+        if _action_cooldown_seconds <= 0:
+            return None
+        now = time.monotonic()
+        key = (username, action)
+        last = _action_cooldowns.get(key)
+        if last is not None and (now - last) < _action_cooldown_seconds:
+            return max(1, math.ceil(_action_cooldown_seconds - (now - last)))
+        _action_cooldowns[key] = now
+        if len(_action_cooldowns) > 1024:
+            cutoff = now - _action_cooldown_seconds
+            for k in [k for k, ts in _action_cooldowns.items() if ts <= cutoff]:
+                _action_cooldowns.pop(k, None)
+        return None
+
+    def _clear_action_cooldown(username: str, action: str) -> None:
+        _action_cooldowns.pop((username, action), None)
+
     def _login_form_response(
         error: Optional[str] = None,
         status_code: int = 200,
@@ -3537,7 +3616,11 @@ def create_app(custom_settings: Optional[Settings] = None):
     ) -> HTMLResponse:
         """Render the login form together with a FRESH prelogin CSRF pair."""
         token = _issue_prelogin(app_settings.session_secret)
-        response = HTMLResponse(_login_page(error, token, next_path), status_code=status_code)
+        response = HTMLResponse(
+            _login_page(error, token, next_path),
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
         response.set_cookie(
             PRELOGIN_COOKIE_NAME,
             token,
@@ -3694,7 +3777,7 @@ def create_app(custom_settings: Optional[Settings] = None):
             return too_large
         if not verify_csrf(session_value, str(form.get("csrf_token", ""))):
             return HTMLResponse(
-                _message_page("Invalid or missing CSRF token."), status_code=403
+                _message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403
             )
         response = RedirectResponse("/login", status_code=303)
         # Audit F-13: logout must revoke server-side, not just in this browser.
@@ -3723,7 +3806,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         try:
             raw_token = await run_in_threadpool(store.regenerate_token, user.username)
         except ValueError as e:
@@ -3745,14 +3828,17 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         email = str(form.get("email", "")).strip()
         password = str(form.get("password", ""))
         if not email or not password:
             return _redirect_with_flash(
                 "/", "Both AnkiWeb email and password are required.", kind="error", request=request
             )
-        await run_in_threadpool(store.set_ankiweb_credentials, user.username, email, password)
+        try:
+            await run_in_threadpool(store.set_ankiweb_credentials, user.username, email, password)
+        except ValueError as e:
+            return _bad_request(f"Could not save credentials: {e}", back_href="/", back_label="Back to portal")
         tool_sync_manager.invalidate_pretool_ttl(user.username)
         await session_guard.drop_user_sessions(user.username)
         logger.info("Portal AnkiWeb credentials update for %r", user.username)
@@ -3767,7 +3853,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         try:
             await run_in_threadpool(store.clear_ankiweb_credentials, user.username)
         except ValueError as e:
@@ -3785,7 +3871,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         if tool_sync_manager.maintenance_mode:
             return _redirect_with_flash(
                 "/", "Worker is currently in maintenance mode; checks are paused.", kind="error", request=request
@@ -3794,6 +3880,14 @@ def create_app(custom_settings: Optional[Settings] = None):
             return _redirect_with_flash(
                 "/",
                 "AnkiWeb credentials are not set — save them before testing.",
+                kind="error",
+                request=request,
+            )
+        wait_s = _check_action_cooldown(user.username, "test_credentials")
+        if wait_s is not None:
+            return _redirect_with_flash(
+                "/",
+                f"Please wait {wait_s}s before testing AnkiWeb credentials again.",
                 kind="error",
                 request=request,
             )
@@ -3822,7 +3916,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         current_password = str(form.get("current_password", ""))
         new_password = str(form.get("new_password", ""))
         confirm_password = str(form.get("confirm_password", ""))
@@ -3900,7 +3994,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         grant_id = str(form.get("grant_id", "")).strip()
         if not grant_id:
             return _redirect_with_flash("/", "Missing OAuth grant ID.", kind="error", request=request)
@@ -3920,7 +4014,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         if tool_sync_manager.maintenance_mode:
             return _redirect_with_flash(
                 "/",
@@ -3942,6 +4036,14 @@ def create_app(custom_settings: Optional[Settings] = None):
                 back_href="/",
                 back_label="Back to portal",
             )
+        wait_s = _check_action_cooldown(user.username, "sync")
+        if wait_s is not None:
+            return _redirect_with_flash(
+                "/",
+                f"Please wait {wait_s}s before syncing again.",
+                kind="error",
+                request=request,
+            )
         try:
             result = await portal_registry.sync_user(
                 user.username,
@@ -3953,6 +4055,9 @@ def create_app(custom_settings: Optional[Settings] = None):
         except ValueError as e:
             # Account deleted mid-request; mirror the admin handlers' 400.
             return _bad_request(f"Could not sync: {e}", back_href="/", back_label="Back to portal")
+        if result.get("full_sync_required"):
+            # Allow immediate follow-up submission once the user picks upload/download.
+            _clear_action_cooldown(user.username, "sync")
         if result.get("success"):
             # Audit F-08: this portal sync just reconciled local and AnkiWeb —
             # stamp the pre-tool cooldown so the next tool call does not pay a
@@ -4001,12 +4106,20 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         # Maintenance gate AFTER body cap + CSRF (#29).
         if tool_sync_manager.maintenance_mode:
             return _redirect_with_flash(
                 "/",
                 "Worker is currently in maintenance mode; writes are paused.",
+                kind="error",
+                request=request,
+            )
+        wait_s = _check_action_cooldown(user.username, "backup_create")
+        if wait_s is not None:
+            return _redirect_with_flash(
+                "/",
+                f"Please wait {wait_s}s before creating another snapshot.",
                 kind="error",
                 request=request,
             )
@@ -4046,7 +4159,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/", "Back to portal"), status_code=403)
         # Maintenance gate AFTER body cap + CSRF (#29).
         if tool_sync_manager.maintenance_mode:
             return _redirect_with_flash(
@@ -4147,7 +4260,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/admin", "Back to admin"), status_code=403)
         enabled = str(form.get("enabled", "")).strip().lower() in ("1", "true", "on", "yes")
         tool_sync_manager.set_maintenance_mode(enabled)
         logger.info("Admin %r set maintenance_mode=%s", admin.username, enabled)
@@ -4167,7 +4280,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/admin", "Back to admin"), status_code=403)
         username = str(form.get("username", "")).strip()
         password = str(form.get("password", ""))
         role = str(form.get("role", "user"))
@@ -4193,7 +4306,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/admin", "Back to admin"), status_code=403)
         username = str(form.get("username", "")).strip()
         new_password = str(form.get("new_password", ""))
         if not new_password:
@@ -4220,7 +4333,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/admin", "Back to admin"), status_code=403)
         username = str(form.get("username", "")).strip()
         try:
             raw_token = await run_in_threadpool(store.regenerate_token, username)
@@ -4240,7 +4353,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/admin", "Back to admin"), status_code=403)
         username = str(form.get("username", "")).strip()
         role = str(form.get("role", ""))
         target = store.get(username)
@@ -4270,7 +4383,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/admin", "Back to admin"), status_code=403)
         username = str(form.get("username", "")).strip()
         confirm = str(form.get("confirm_username", "")).strip()
         if not username or confirm != username:
@@ -4368,7 +4481,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/portal/tools", "Back to tools"), status_code=403)
         try:
             patterns = parse_pattern_text(str(form.get("patterns", "")))
         except ValueError as e:
@@ -4395,7 +4508,7 @@ def create_app(custom_settings: Optional[Settings] = None):
         if too_large is not None:
             return too_large
         if not _csrf_ok(session_value, form):
-            return HTMLResponse(_message_page("Invalid or missing CSRF token."), status_code=403)
+            return HTMLResponse(_message_page("Invalid or missing CSRF token.", "/admin", "Back to admin"), status_code=403)
         try:
             patterns = parse_pattern_text(str(form.get("patterns", "")))
         except ValueError as e:
@@ -4458,6 +4571,32 @@ def create_app(custom_settings: Optional[Settings] = None):
     # AFTER AuthMiddleware so it sits OUTSIDE it in the stack (the last
     # add_middleware is outermost) — AuthMiddleware's own 401/WWW-Authenticate
     # responses must get the headers too. Set-if-absent: handlers can override.
+    if app_settings.allowed_hosts:
+        trusted_hosts: List[str] = []
+        for item in app_settings.allowed_hosts.split(","):
+            host_entry = item.strip()
+            if not host_entry:
+                continue
+            if host_entry.startswith("["):
+                host_only = host_entry.split("]", 1)[0] + "]"
+            elif ":" in host_entry:
+                host_only = host_entry.rsplit(":", 1)[0]
+            else:
+                host_only = host_entry
+            if host_only and host_only not in trusted_hosts:
+                trusted_hosts.append(host_only)
+        if trusted_hosts:
+            # Always keep loopback hosts allowed so in-container /health probes
+            # (http://127.0.0.1:8000/health) succeed when ALLOWED_HOSTS is set.
+            for loopback in ("127.0.0.1", "localhost", "[::1]"):
+                if loopback not in trusted_hosts:
+                    trusted_hosts.append(loopback)
+            app.add_middleware(
+                TrustedHostMiddleware,
+                allowed_hosts=trusted_hosts,
+                www_redirect=False,
+            )
+
     app.add_middleware(SecurityHeadersMiddleware)
 
     # Introspection handles for tests/ops: the registry and store THIS app owns.
@@ -4469,6 +4608,7 @@ def create_app(custom_settings: Optional[Settings] = None):
     app.state.anki_tool_policy = tool_policy_store
     app.state.anki_tool_usage = tool_usage_log
     app.state.anki_rate_limiter = app_rate_limiter  # audit F-14: per-app limiter
+    app.state.anki_action_cooldowns = _action_cooldowns
 
     # Per-user collection lifecycle (Task 3): a background task closes
     # collections idle beyond idle_timeout_minutes every minute, and shutdown
@@ -4542,6 +4682,15 @@ def _bootstrap_first_admin(app_settings: Settings) -> None:
     if not user_store.list_users():
         username = app_settings.admin_username or "admin"
         generated = not app_settings.admin_password
+        if not generated and (
+            not app_settings.admin_password.strip()
+            or len(app_settings.admin_password) < MIN_PASSWORD_LENGTH
+        ):
+            logger.error(
+                "FATAL: ADMIN_PASSWORD must be at least %d characters and not whitespace-only.",
+                MIN_PASSWORD_LENGTH,
+            )
+            raise SystemExit(1)
         password = app_settings.admin_password or secrets.token_urlsafe(18)
         credentials_path: Optional[str] = None
         if generated:

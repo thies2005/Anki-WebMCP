@@ -101,10 +101,10 @@ def _truncate_html(text: str, cap: int, *, strip_style: bool = False) -> Tuple[s
 
 
 def _partition_existing(col, card_ids: List[int]) -> Tuple[List[int], List[int]]:
-    """Split requested card IDs into existing and missing (single read each)."""
+    """Split deduplicated requested card IDs into existing and missing (single read each)."""
     existing = []
     missing = []
-    for cid in card_ids:
+    for cid in dict.fromkeys(card_ids):
         (existing if _get_card_or_none(col, cid) is not None else missing).append(cid)
     return existing, missing
 
@@ -266,7 +266,10 @@ async def set_due_date(
     logger.info("Executing set_due_date for %r over %d card(s): days=%r", username, len(card_ids), days)
 
     def _apply(col, existing):
-        col.sched.set_due_date(existing, days, None)
+        try:
+            col.sched.set_due_date(existing, days, None)
+        except InvalidInput as exc:
+            raise CollectionToolError(f"Invalid due date {days!r}: {exc}") from exc
         return {"days": days}
 
     return await _ids_mutation(
@@ -287,6 +290,11 @@ async def move_cards(
     def _apply(col, existing):
         if deck_id not in {d.id for d in col.decks.all_names_and_ids()}:
             raise CollectionToolError(f"Deck with ID {deck_id} not found in collection.")
+        deck_dict = col.decks.get(deck_id, default=False)
+        if deck_dict and deck_dict.get("dyn"):
+            raise CollectionToolError(
+                f"Cannot move cards into filtered (dynamic) deck {deck_id} ({col.decks.name(deck_id)!r})."
+            )
         col.set_deck(existing, deck_id)
         return {"deck_id": deck_id}
 
@@ -335,6 +343,9 @@ def _deck_selection(col, deck_id: int):
     error). Selecting a parent deck natively includes its subdecks.
     """
     previous = col.decks.get_current_id()
+    if deck_id == previous:
+        yield
+        return
     col.decks.select(deck_id)
     try:
         yield
@@ -417,12 +428,12 @@ async def answer_card(
     def _answer(col) -> Dict[str, Any]:
         deck_id = _queue_deck_id(col, deck, card_id=card_id)
         with _deck_selection(col, deck_id):
-            out = col.sched.get_queued_cards(fetch_limit=50)
+            out = col.sched.get_queued_cards(fetch_limit=100)
             queued = next((q for q in out.cards if q.card.id == card_id), None)
             if queued is None:
                 raise CollectionToolError(
                     f"card {card_id} is not currently in the review queue (not due or not "
-                    f"scheduled under today's limits), or it sits deeper than the first 50 "
+                    f"scheduled under today's limits), or it sits deeper than the first 100 "
                     f"queued cards of deck {col.decks.name(deck_id)!r}. Call get_review_queue "
                     "with the same deck to see what is currently queued."
                 )
@@ -434,7 +445,7 @@ async def answer_card(
             answer = col.sched.build_answer(card=card, states=queued.states, rating=_RATING_BY_LEVEL[rating])
             col.sched.answer_card(answer)
             reloaded = col.get_card(card_id)
-            after = col.sched.get_queued_cards(fetch_limit=50)
+            after = col.sched.get_queued_cards(fetch_limit=1)
             # The deck's TRUE remaining queue: the same per-kind sum
             # get_review_queue reports (len(after.cards) is only the
             # fetch-limited prefix, not the whole queue). The answered card
@@ -473,6 +484,7 @@ async def answer_card(
 # _QUERY_CHUNK): selections are unbounded and SQLite caps host parameters
 # (999 on old builds), so selection-wide reads run in bounded batches.
 _QUERY_CHUNK = 500
+_MAX_CARD_SELECTION = 2000
 
 
 def _resolve_card_selection(
@@ -500,6 +512,11 @@ def _resolve_card_selection(
             raise CollectionToolError(f"Invalid search query {query!r}: {exc}") from exc
         if not cids:
             raise CollectionToolError(f"No cards matched query {query!r}; nothing to change.")
+        if len(cids) > _MAX_CARD_SELECTION:
+            raise CollectionToolError(
+                f"Query {query!r} matched {len(cids)} cards, exceeding the per-request "
+                f"limit of {_MAX_CARD_SELECTION}; narrow the search query."
+            )
         return cids
     # Dedupe preserving order: a repeated ID would inflate the reported counts.
     # Chunk IN-queries for SQLite parameter bounds (#33).
