@@ -252,6 +252,7 @@ def _redirect_uri_allowed(uri: str) -> bool:
         return False
     try:
         parsed = urlparse(uri)
+        port = parsed.port
     except ValueError:
         return False
     if not parsed.netloc or parsed.fragment:
@@ -259,6 +260,8 @@ def _redirect_uri_allowed(uri: str) -> bool:
     if parsed.username is not None or parsed.password is not None:
         return False
     if not _VALID_HOST_RE.match(parsed.netloc):
+        return False
+    if port is not None and not (1 <= port <= 65535):
         return False
     if parsed.scheme == "https":
         return True
@@ -346,16 +349,84 @@ class OAuthStore:
         try:
             with open(self.file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object")
             clients = data.get("clients", {})
             refresh = data.get("refresh_tokens", {})
             access = data.get("access_tokens", {})
+            rotated = data.get("rotated_refresh_tokens", {})
             if (
                 not isinstance(clients, dict)
                 or not isinstance(refresh, dict)
                 or not isinstance(access, dict)
             ):
                 raise ValueError("expected a JSON object with clients/refresh_tokens/access_tokens objects")
-        except (OSError, ValueError, AttributeError) as e:
+
+            loaded_clients: Dict[str, dict] = {}
+            for key, rec in clients.items():
+                if not isinstance(rec, dict):
+                    continue
+                uris = rec.get("redirect_uris")
+                if not isinstance(uris, list) or not all(isinstance(u, str) for u in uris):
+                    continue
+                try:
+                    float(rec.get("created_at", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                loaded_clients[str(key)] = {**rec, "redirect_uris": list(uris)}
+
+            loaded_refresh: Dict[str, dict] = {}
+            for key, rec in refresh.items():
+                if not isinstance(rec, dict):
+                    continue
+                if not isinstance(rec.get("username"), str) or not rec.get("username"):
+                    continue
+                if not isinstance(rec.get("client_id"), str) or not rec.get("client_id"):
+                    continue
+                try:
+                    float(rec.get("created_at", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                loaded_refresh[str(key)] = dict(rec)
+
+            now = time.time()
+            loaded_access: Dict[str, dict] = {}
+            for key, rec in access.items():
+                if not isinstance(rec, dict):
+                    continue
+                if not isinstance(rec.get("username"), str) or not rec.get("username"):
+                    continue
+                try:
+                    expires_at = float(rec.get("expires_at", 0.0))
+                    float(rec.get("created_at", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                if expires_at > now:
+                    loaded_access[str(key)] = dict(rec)
+
+            rotated_cutoff = now - ROTATED_REFRESH_TTL_SECONDS
+            loaded_rotated: Dict[str, Tuple[str, str, float]] = {}
+            if isinstance(rotated, dict):
+                for key, rec in rotated.items():
+                    if not isinstance(rec, dict):
+                        continue
+                    gid = rec.get("grant_id")
+                    uname = rec.get("username")
+                    try:
+                        rotated_at = float(rec.get("rotated_at", 0.0))
+                    except (TypeError, ValueError):
+                        continue
+                    if (
+                        isinstance(gid, str)
+                        and gid
+                        and isinstance(uname, str)
+                        and uname
+                        and rotated_at >= rotated_cutoff
+                    ):
+                        loaded_rotated[str(key)] = (gid, uname, rotated_at)
+            if len(loaded_rotated) > MAX_ROTATED_REFRESH_HISTORY:
+                loaded_rotated = dict(list(loaded_rotated.items())[-MAX_ROTATED_REFRESH_HISTORY:])
+        except (OSError, ValueError, TypeError, AttributeError) as e:
             logger.warning(
                 "OAuth state at %s is unreadable or corrupt (%s); starting fresh "
                 "(clients re-register; refresh tokens re-consent)",
@@ -363,26 +434,45 @@ class OAuthStore:
                 e,
             )
             return
-        self._clients = {str(key): rec for key, rec in clients.items() if isinstance(rec, dict)}
-        self._refresh = {str(key): rec for key, rec in refresh.items() if isinstance(rec, dict)}
-        now = time.time()
-        self._access = {
-            str(key): rec
-            for key, rec in access.items()
-            if isinstance(rec, dict) and float(rec.get("expires_at", 0.0)) > now
-        }
+        self._clients = loaded_clients
+        self._refresh = loaded_refresh
+        self._access = loaded_access
+        self._rotated_refresh = loaded_rotated
         logger.info(
-            "Loaded %d OAuth clients, %d refresh-token hashes, and %d active access tokens from %s",
+            "Loaded %d OAuth clients, %d refresh-token hashes, %d active access tokens, "
+            "and %d rotated refresh hashes from %s",
             len(self._clients),
             len(self._refresh),
             len(self._access),
+            len(self._rotated_refresh),
             self.file_path,
         )
+
+    def _backup_state_locked(self) -> Tuple[dict, dict, dict, dict]:
+        """Caller holds ``_lock``. Shallow-copy persisted maps for rollback on save failure."""
+        return (
+            dict(self._clients),
+            dict(self._refresh),
+            dict(self._access),
+            dict(self._rotated_refresh),
+        )
+
+    def _restore_state_if_seq(self, seq: int, backup: Tuple[dict, dict, dict, dict]) -> None:
+        """Rollback in-memory state if no newer mutation superseded ``seq``."""
+        with self._lock:
+            if self._state_seq == seq:
+                self._clients, self._refresh, self._access, self._rotated_refresh = backup
 
     def _snapshot_locked(self) -> Tuple[int, dict]:
         """Caller holds ``_lock``. Produce a deep-copied JSON-serializable state snapshot."""
         self._state_seq += 1
         now = time.time()
+        rotated_cutoff = now - ROTATED_REFRESH_TTL_SECONDS
+        non_expired_rotated = [
+            (k, v) for k, v in self._rotated_refresh.items() if v[2] >= rotated_cutoff
+        ]
+        if len(non_expired_rotated) > MAX_ROTATED_REFRESH_HISTORY:
+            non_expired_rotated = non_expired_rotated[-MAX_ROTATED_REFRESH_HISTORY:]
         payload = {
             "clients": {
                 k: {**v, "redirect_uris": list(v.get("redirect_uris", []))}
@@ -394,6 +484,10 @@ class OAuthStore:
                 for k, v in self._access.items()
                 if float(v.get("expires_at", 0.0)) > now
             },
+            "rotated_refresh_tokens": {
+                k: {"grant_id": v[0], "username": v[1], "rotated_at": v[2]}
+                for k, v in non_expired_rotated
+            },
         }
         return self._state_seq, payload
 
@@ -402,6 +496,7 @@ class OAuthStore:
         with self._save_lock:
             if seq <= self._written_seq:
                 return
+            payload_text = json.dumps(payload, indent=2)
             dir_name = os.path.dirname(self.file_path)
             if dir_name:
                 os.makedirs(dir_name, mode=0o700, exist_ok=True)
@@ -411,7 +506,7 @@ class OAuthStore:
             )
             try:
                 with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, indent=2)
+                    f.write(payload_text)
                     f.flush()
                     os.fsync(f.fileno())
                 # mkstemp already creates the file 0o600; re-assert in case of umask oddities.
@@ -455,6 +550,7 @@ class OAuthStore:
             "created_at": now,
         }
         with self._lock:
+            backup = self._backup_state_locked()
             if len(self._clients) >= MAX_CLIENTS:
                 referenced = (
                     {rec.get("client_id") for rec in self._refresh.values()}
@@ -488,7 +584,11 @@ class OAuthStore:
                 )
             self._clients[client_id] = record
             seq, snapshot = self._snapshot_locked()
-        self._write_snapshot_atomic(seq, snapshot)
+        try:
+            self._write_snapshot_atomic(seq, snapshot)
+        except Exception:
+            self._restore_state_if_seq(seq, backup)
+            raise
         logger.info(
             "Registered OAuth client %r (%d redirect URIs)", client_id, len(record["redirect_uris"])
         )
@@ -603,12 +703,15 @@ class OAuthStore:
         are persisted immediately so a restart cannot resurrect them.
         """
         snapshot_info = None
+        backup = None
         with self._lock:
+            backup = self._backup_state_locked()
             self._codes = {
                 code: record
                 for code, record in self._codes.items()
                 if record.get("username") != username
             }
+            had_rotated = any(info[1] == username for info in self._rotated_refresh.values())
             self._rotated_refresh = {
                 th: info for th, info in self._rotated_refresh.items() if info[1] != username
             }
@@ -626,10 +729,14 @@ class OAuthStore:
             ]
             for token_hash in stale_access:
                 del self._access[token_hash]
-            if stale_refresh or stale_access:
+            if stale_refresh or stale_access or had_rotated:
                 snapshot_info = self._snapshot_locked()
         if snapshot_info is not None:
-            self._write_snapshot_atomic(*snapshot_info)
+            try:
+                self._write_snapshot_atomic(*snapshot_info)
+            except Exception:
+                self._restore_state_if_seq(snapshot_info[0], backup)
+                raise
             logger.info(
                 "Dropped OAuth state for %r (%d refresh grant(s), %d access token(s), codes included)",
                 username,
@@ -673,9 +780,14 @@ class OAuthStore:
     def issue_refresh(self, username: str, client_id: str) -> str:
         """Mint a refresh token; only its sha256 is persisted. Returns the raw value."""
         with self._lock:
+            backup = self._backup_state_locked()
             raw = self._store_refresh_locked(username, client_id)
             seq, snapshot = self._snapshot_locked()
-        self._write_snapshot_atomic(seq, snapshot)
+        try:
+            self._write_snapshot_atomic(seq, snapshot)
+        except Exception:
+            self._restore_state_if_seq(seq, backup)
+            raise
         logger.info("Issued refresh token for %r (client %r)", username, client_id)
         return raw
 
@@ -694,6 +806,7 @@ class OAuthStore:
         snapshot_info = None
         result = None
         with self._lock:
+            backup = self._backup_state_locked()
             record = self._refresh.pop(token_hash, None)
             if record is None:
                 reused = self._rotated_refresh.get(token_hash)
@@ -719,7 +832,11 @@ class OAuthStore:
                 out["grant_id"] = grant_id
                 result = (new_raw, out)
         if snapshot_info is not None:
-            self._write_snapshot_atomic(*snapshot_info)
+            try:
+                self._write_snapshot_atomic(*snapshot_info)
+            except Exception:
+                self._restore_state_if_seq(snapshot_info[0], backup)
+                raise
         return result
 
     def _store_refresh_locked(
@@ -790,10 +907,15 @@ class OAuthStore:
         """Issue an independent revocable access token + rotating refresh token for a grant."""
         grant_id = secrets.token_urlsafe(16)
         with self._lock:
+            backup = self._backup_state_locked()
             refresh_raw = self._store_refresh_locked(username, client_id, grant_id=grant_id)
             access_raw, expires_in = self._store_access_locked(username, client_id, grant_id, scope)
             seq, snapshot = self._snapshot_locked()
-        self._write_snapshot_atomic(seq, snapshot)
+        try:
+            self._write_snapshot_atomic(seq, snapshot)
+        except Exception:
+            self._restore_state_if_seq(seq, backup)
+            raise
         logger.info("Issued OAuth tokens for %r (client %r)", username, client_id)
         return access_raw, refresh_raw, expires_in
 
@@ -810,6 +932,7 @@ class OAuthStore:
         snapshot_info = None
         result = None
         with self._lock:
+            backup = self._backup_state_locked()
             record = self._refresh.pop(token_hash, None)
             if record is None:
                 reused = self._rotated_refresh.get(token_hash)
@@ -838,7 +961,11 @@ class OAuthStore:
                 out["grant_id"] = grant_id
                 result = (access_raw, new_refresh, expires_in, out)
         if snapshot_info is not None:
-            self._write_snapshot_atomic(*snapshot_info)
+            try:
+                self._write_snapshot_atomic(*snapshot_info)
+            except Exception:
+                self._restore_state_if_seq(snapshot_info[0], backup)
+                raise
         return result
 
     def authenticate_access_token(self, raw_token: str) -> Optional[dict]:
@@ -890,6 +1017,7 @@ class OAuthStore:
             return False
         snapshot_info = None
         with self._lock:
+            backup = self._backup_state_locked()
             removed = False
             for token_hash, record in list(self._refresh.items()):
                 if record.get("username") != username:
@@ -907,7 +1035,11 @@ class OAuthStore:
             if removed:
                 snapshot_info = self._snapshot_locked()
         if snapshot_info is not None:
-            self._write_snapshot_atomic(*snapshot_info)
+            try:
+                self._write_snapshot_atomic(*snapshot_info)
+            except Exception:
+                self._restore_state_if_seq(snapshot_info[0], backup)
+                raise
             logger.info("Revoked OAuth grant %r for %r", grant_id, username)
         return removed
 
@@ -1222,7 +1354,9 @@ def add_oauth_routes(app, store: OAuthStore, user_store: UserStore, settings: Se
             )
             redirect_params = {"code": code, **redirect_params}
         return RedirectResponse(
-            _append_redirect_params(values["redirect_uri"], redirect_params), status_code=302
+            _append_redirect_params(values["redirect_uri"], redirect_params),
+            status_code=302,
+            headers=_NO_STORE_HEADERS,
         )
 
     # -- token endpoint (PKCE codes and rotating refresh tokens) ----------------

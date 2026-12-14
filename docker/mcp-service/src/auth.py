@@ -123,7 +123,8 @@ class AuthMiddleware:
     def _matches_mcp_path(self, path: str) -> bool:
         if self.session_guard is None:
             return False
-        mcp_base = self.session_guard.mcp_path.rstrip("/") or "/"
+        stripped = (self.session_guard.mcp_path or "").strip().strip("/")
+        mcp_base = f"/{stripped}" if stripped else "/"
         if mcp_base == "/":
             return path != "/health" and path not in WEB_AUTH_PATHS
         return path == mcp_base or path.startswith(mcp_base + "/")

@@ -5,9 +5,10 @@ import re
 from typing import Any
 
 _SECRET_KV_KEYS_PATTERN = (
-    r"api[_-]?key|key|token|auth|password|secret|hkey|"
-    r"code_verifier|refresh_token|access_token|client_secret|"
-    r"ankiweb_password|token_plaintext|anki_session|anki_flash|anki_prelogin|"
+    r"(?!idempotency_key\b)(?:[A-Za-z0-9_]+_)?(?:secret|password|token|key)|"
+    r"(?:password|token)_hash|"
+    r"api[_-]?key|auth|hkey|"
+    r"code_verifier|token_plaintext|anki_session|anki_flash|anki_prelogin|"
     r"authorization|x-api-key|set-cookie|cookie"
 )
 
@@ -21,6 +22,8 @@ _PATTERNS = [
     (re.compile(r"(\b(?:Set-Cookie|Cookie)\s*:\s*)(?![\"'])([^\r\n]+)", re.IGNORECASE), r"\1[REDACTED]"),
     # App cookies appearing in name=value form anywhere
     (re.compile(r"\b(anki_session|anki_flash|anki_prelogin)(\s*=\s*)([^;\s\"',&]+)", re.IGNORECASE), r"\1\2[REDACTED]"),
+    # OAuth authorization codes in URL query strings (?code=... or &code=...)
+    (re.compile(r'([?&]code=)([^&\s"\'<>]+)', re.IGNORECASE), r"\1[REDACTED]"),
     # Key-value pairs with a QUOTED value — "password": "my \"secret\" pass".
     # Audit F-13 + #28: escape-aware quoted patterns run BEFORE the bare pattern.
     (re.compile(r'((?<![A-Za-z0-9_])["\']?(?:' + _SECRET_KV_KEYS_PATTERN + r')["\']?\s*[:=]\s*")((?:\\.|[^"\\])*)(")', re.IGNORECASE), r'\1[REDACTED]\3'),
@@ -44,15 +47,28 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 # Secret-bearing dict keys. Generic names cover every real secret this service
 # handles (session_secret, admin_password, per-user MCP tokens, AnkiWeb
 # credentials); the deleted legacy env-var names are NOT listed. Audit F-13
-# adds the compound names the exact-match lookup used to miss: the OAuth
-# grant material and the stored credential fields.
+# and SEC-05 cover both explicit compound names and suffix-based matching.
 _SENSITIVE_KEYS = {
     "key", "apikey", "api_key", "token", "auth", "password", "secret",
     "hkey", "authorization", "x-api-key",
     "refresh_token", "access_token", "code_verifier", "ankiweb_password",
     "token_plaintext", "client_secret",
+    "csrf_token", "session_secret", "admin_password", "data_encryption_key",
+    "new_password", "password_hash",
     "anki_session", "anki_flash", "anki_prelogin", "cookie", "set-cookie",
 }
+
+_SENSITIVE_KEY_SUFFIXES = ("_secret", "_password", "_token", "_key", "_hash")
+
+
+_NON_SENSITIVE_KEYS = {"idempotency_key"}
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    lowered = str(key).lower()
+    if lowered in _NON_SENSITIVE_KEYS:
+        return False
+    return lowered in _SENSITIVE_KEYS or lowered.endswith(_SENSITIVE_KEY_SUFFIXES)
 
 
 def redact_string(message: str) -> str:
@@ -69,7 +85,7 @@ def sanitize_data(data: Any) -> Any:
     if isinstance(data, dict):
         sanitized = {}
         for k, v in data.items():
-            if str(k).lower() in _SENSITIVE_KEYS:
+            if _is_sensitive_key(k):
                 sanitized[k] = "[REDACTED]"
             else:
                 sanitized[k] = sanitize_data(v)

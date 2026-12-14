@@ -36,8 +36,9 @@ consecutive failures) and a per-source aggregate ``("", ip)`` key (30
 failures regardless of username, bounding the password-verification work an
 attacker can force from one address by rotating usernames). Both share the
 same 15-minute lockout window, entries age out with inactivity, and the dict
-is bounded (oldest entries evicted) so attacker-controlled key churn cannot
-grow memory without limit.
+is bounded (oldest unlocked entries evicted before locked entries) so
+attacker-controlled key churn cannot grow memory without limit or flush active
+lockouts.
 """
 
 import base64
@@ -231,8 +232,9 @@ class LoginRateLimiter:
     Entries expire ``lockout_seconds`` after their most recent failure, so
     counters age out with inactivity and a lapsed lockout requires a fresh run
     of failures. Entries are pruned lazily on each call and the dict is capped
-    at ``max_entries`` (oldest activity evicted first) to bound memory under
-    key churn — both key shapes share the one cap.
+    at ``max_entries`` (oldest unlocked entries evicted first, then oldest
+    locked entries) to bound memory under key churn without allowing IP
+    rotation to flush active lockouts — both key shapes share the one cap.
 
     ``now_fn`` defaults to ``time.time`` and is injectable for deterministic
     tests of expiry behavior.
@@ -279,7 +281,7 @@ class LoginRateLimiter:
                 # single ("", ip) bump below already counts those attempts.
                 self._bump((username, ip), self.max_failures, now, scope="account")
             self._bump(("", ip), self.max_ip_failures, now, scope="source")
-            self._evict_over_cap()
+            self._evict_over_cap(now)
 
     def record_success(self, username: str, ip: str) -> None:
         """A successful login clears the username key's history entirely.
@@ -322,10 +324,20 @@ class LoginRateLimiter:
         for key in [k for k, v in self._entries.items() if now >= v[2]]:
             del self._entries[key]
 
-    def _evict_over_cap(self) -> None:
-        """Evict oldest-activity entries (dict order) until within the cap."""
+    def _evict_over_cap(self, now: Optional[float] = None) -> None:
+        """Evict oldest-activity unlocked entries first, then oldest locked entries."""
+        if len(self._entries) <= self.max_entries:
+            return
+        if now is None:
+            now = self._now()
         while len(self._entries) > self.max_entries:
-            self._entries.pop(next(iter(self._entries)))
+            victim = next(
+                (k for k, v in self._entries.items() if now >= v[1]),
+                None,
+            )
+            if victim is None:
+                victim = next(iter(self._entries))
+            self._entries.pop(victim)
 
 
 class SlidingWindowRateLimiter:

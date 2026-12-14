@@ -10,7 +10,7 @@ stopped one):
     docker compose run --rm anki-mcp python -m src.useradmin set-role alice admin
 
 The store path comes from --users-file or the USERS_FILE environment variable,
-defaulting to /data/users.json (the container path).
+defaulting to ${DATA_DIR}/users.json (or /data/users.json when DATA_DIR is unset).
 
 IMPORTANT: stop the service first (``docker compose stop anki-mcp``). The
 running service loads the store once at startup and writes its in-memory copy
@@ -50,17 +50,29 @@ def _resolve_encryption_secret(users_path: str) -> str:
     return ""
 
 
-def _open_store(args: argparse.Namespace) -> UserStore:
-    path = args.users_file or os.getenv("USERS_FILE") or DEFAULT_USERS_FILE
+def _open_store(args: argparse.Namespace, *, mutating: bool = False) -> UserStore:
     data_dir = os.getenv("DATA_DIR", "").strip()
+    path = (
+        args.users_file
+        or os.getenv("USERS_FILE", "").strip()
+        or os.path.join(data_dir or "/data", "users.json")
+    )
     bootstrap_path = (
         os.path.join(data_dir, "initial-admin-password.txt") if data_dir else None
     )
+    secret = _resolve_encryption_secret(path)
+    if mutating and not secret and os.path.exists(path):
+        print(
+            f"WARNING: no encryption secret found (DATA_ENCRYPTION_KEY, SESSION_SECRET, "
+            f"or .session_secret); modifying {path!r} without at-rest encryption.",
+            file=sys.stderr,
+        )
     try:
         return UserStore(
             path,
-            encryption_secret=_resolve_encryption_secret(path),
+            encryption_secret=secret,
             bootstrap_credentials_path=bootstrap_path,
+            require_encryption=bool(secret),
         )
     except (OSError, ValueError) as e:
         # A missing file yields an empty store instead of raising; a corrupt or
@@ -71,7 +83,7 @@ def _open_store(args: argparse.Namespace) -> UserStore:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    store = _open_store(args)
+    store = _open_store(args, mutating=False)
     users = sorted(store.list_users(), key=lambda u: u.username)
     if not users:
         print(f"No accounts found in {store.file_path} (a missing file reads as an empty store).")
@@ -86,7 +98,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_reset_password(args: argparse.Namespace) -> int:
-    store = _open_store(args)
+    store = _open_store(args, mutating=True)
     if args.username not in {u.username for u in store.list_users()}:
         print(f"ERROR: unknown username: {args.username!r}", file=sys.stderr)
         return 1
@@ -118,7 +130,7 @@ def cmd_reset_password(args: argparse.Namespace) -> int:
 
 
 def cmd_set_role(args: argparse.Namespace) -> int:
-    store = _open_store(args)
+    store = _open_store(args, mutating=True)
     if args.role not in ("admin", "user"):
         print(f"ERROR: role must be 'admin' or 'user', got {args.role!r}.", file=sys.stderr)
         return 1
@@ -148,7 +160,7 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--users-file",
         default="",
-        help="Path to users.json (default: the USERS_FILE env var, else /data/users.json).",
+        help="Path to users.json (default: USERS_FILE env var, else ${DATA_DIR}/users.json or /data/users.json).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
