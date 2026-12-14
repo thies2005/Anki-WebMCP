@@ -1,6 +1,6 @@
 """Per-user MCP tool-usage log rendered on the portal's Tools page.
 
-One JSON file per account at ``<data_dir>/users/<username>/tool_usage.json``,
+One JSONL file per account at ``<data_dir>/users/<username>/tool_usage.jsonl``,
 appended by the ``_tool_guard`` wrapper in :mod:`src.main` on EVERY tool
 call — reads included, and refused (disabled-tool) calls too — so the portal
 shows what connectors actually did. When an account is deleted the whole
@@ -11,26 +11,46 @@ GROWTH LIMIT: a ring buffer capped at MAX_ENTRIES most-recent entries;
 persistence mirrors :class:`src.ledger.IdempotencyLedger` (atomic
 mkstemp -> fsync -> os.replace under a per-user asyncio lock).
 
-Client-controlled text (the error snippet) is control-char stripped and
-length-capped BEFORE storage (CWE-117 posture): a hostile tool argument can
-neither bloat the file per entry nor smuggle markup into the portal table —
-the page additionally HTML-escapes everything it renders.
+Client-controlled text (the tool name and error snippet) is control-char
+stripped and length-capped BEFORE storage (CWE-117 posture): a hostile tool
+argument can neither bloat the file per entry nor smuggle markup into the
+portal table — the page additionally HTML-escapes everything it renders.
 """
 
 import asyncio
+import collections
+import contextlib
 from datetime import datetime, timezone
 import json
 import logging
 import os
-
-from .logging_util import redact_string
 import tempfile
 from typing import Any, Dict, List, Optional
+
+from .logging_util import redact_string
+from .users import USERNAME_RE
 
 logger = logging.getLogger("anki_mcp.toollog")
 
 MAX_ENTRIES = 1000
 MAX_ERROR_CHARS = 300
+MAX_TOOL_CHARS = 128
+
+
+def _check_username(username: str) -> str:
+    """Path-traversal guard: usernames become directory names under data_dir."""
+    if not isinstance(username, str) or not USERNAME_RE.fullmatch(username):
+        raise ValueError(
+            f"Invalid username {username!r}: must match ^[a-z0-9_-]{{1,32}}$"
+        )
+    return username
+
+
+def sanitize_tool_name(tool: Any) -> str:
+    """Control-char-stripped, length-capped tool name for storage."""
+    text = str(tool)
+    parts = [ch for ch in text if ch >= " " and ch != "\x7f"]
+    return "".join(parts).strip()[:MAX_TOOL_CHARS]
 
 
 def sanitize_error(message: Any) -> str:
@@ -51,15 +71,14 @@ def sanitize_error(message: Any) -> str:
 
 
 class ToolUsageLogger:
-    """Per-user usage-log ring buffers, one JSON file per account.
+    """Per-user usage-log ring buffers, one JSONL file per account.
 
-    Writes hold the per-user asyncio lock while the whole file is rewritten
-    (same trade-off as the idempotency ledger: entry counts are capped, so
-    the rewrite is bounded). The atomic rewrite itself (mkstemp -> json.dump
-    -> fsync -> os.replace) runs on a worker thread via
-    ``asyncio.to_thread`` so the event loop is never blocked by disk I/O;
-    the per-user lock is held across that call, so concurrent ``record``
-    calls stay serialized. Reads return copies, newest first.
+    Writes hold the per-user asyncio lock while appending or compacting.
+    The atomic rewrite itself (mkstemp -> json.dump -> fsync -> os.replace)
+    runs on a worker thread via ``asyncio.to_thread`` so the event loop is
+    never blocked by disk I/O; the per-user lock is held across that call,
+    so concurrent ``record`` calls stay serialized. Reads return copies,
+    newest first.
     """
 
     def __init__(self, data_dir: str, max_entries: int = MAX_ENTRIES):
@@ -70,9 +89,11 @@ class ToolUsageLogger:
         self._locks: Dict[str, asyncio.Lock] = {}
 
     def _file_path(self, username: str) -> str:
+        _check_username(username)
         return os.path.join(self._data_dir, "users", username, "tool_usage.jsonl")
 
     def _legacy_file_path(self, username: str) -> str:
+        _check_username(username)
         return os.path.join(self._data_dir, "users", username, "tool_usage.json")
 
     def _lock_for(self, username: str) -> asyncio.Lock:
@@ -87,7 +108,9 @@ class ToolUsageLogger:
     def _load(self, username: str) -> List[Dict[str, Any]]:
         jsonl_path = self._file_path(username)
         if os.path.exists(jsonl_path):
-            entries: List[Dict[str, Any]] = []
+            entries_deque: collections.deque[Dict[str, Any]] = collections.deque(
+                maxlen=self.max_entries
+            )
             line_count = 0
             try:
                 with open(jsonl_path, "r", encoding="utf-8") as f:
@@ -101,9 +124,8 @@ class ToolUsageLogger:
                         except ValueError:
                             continue
                         if isinstance(parsed, dict):
-                            entries.append(parsed)
-                if len(entries) > self.max_entries:
-                    entries = entries[-self.max_entries :]
+                            entries_deque.append(parsed)
+                entries = list(entries_deque)
                 self._disk_lines[username] = line_count
                 logger.info(
                     "Loaded %d tool-usage entries for %r", len(entries), username
@@ -144,8 +166,10 @@ class ToolUsageLogger:
     def _append_line(self, username: str, entry: Dict[str, Any]) -> None:
         path = self._file_path(username)
         dir_name = os.path.dirname(path)
-        os.makedirs(dir_name, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        os.makedirs(dir_name, mode=0o700, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(dir_name, 0o700)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags, 0o600)
         try:
             with os.fdopen(fd, "a", encoding="utf-8") as f:
@@ -159,7 +183,9 @@ class ToolUsageLogger:
     def _save_atomic(self, username: str, entries: List[Dict[str, Any]]) -> None:
         path = self._file_path(username)
         dir_name = os.path.dirname(path)
-        os.makedirs(dir_name, exist_ok=True)
+        os.makedirs(dir_name, mode=0o700, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(dir_name, 0o700)
         temp_fd, temp_path = tempfile.mkstemp(dir=dir_name, prefix="toolusage_", suffix=".tmp")
         try:
             with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
@@ -187,9 +213,10 @@ class ToolUsageLogger:
         error: Optional[str] = None,
     ) -> None:
         """Append one entry, evicting beyond the cap and compacting periodically."""
+        _check_username(username)
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "tool": tool,
+            "tool": sanitize_tool_name(tool),
             "ok": bool(ok),
             "duration_ms": int(duration_ms),
             "error": sanitize_error(error) if error else None,
@@ -202,7 +229,7 @@ class ToolUsageLogger:
             disk_lines = self._disk_lines.get(username, 0) + 1
             try:
                 if disk_lines >= max(self.max_entries * 2, 20):
-                    await asyncio.to_thread(self._save_atomic, username, entries)
+                    await asyncio.to_thread(self._save_atomic, username, list(entries))
                     self._disk_lines[username] = len(entries)
                 else:
                     await asyncio.to_thread(self._append_line, username, entry)
@@ -212,6 +239,7 @@ class ToolUsageLogger:
 
     async def recent(self, username: str, limit: int = 50) -> List[Dict[str, Any]]:
         """The most recent entries, newest first, as copies."""
+        _check_username(username)
         if limit <= 0:
             return []
         async with self._lock_for(username):
@@ -229,6 +257,7 @@ class ToolUsageLogger:
         posture as ``_lock_for``: a concurrent writer either finishes on the
         old buffer or lazily recreates both entries.
         """
+        _check_username(username)
         self._logs.pop(username, None)
         self._disk_lines.pop(username, None)
         self._locks.pop(username, None)

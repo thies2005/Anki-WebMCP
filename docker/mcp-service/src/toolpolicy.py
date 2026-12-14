@@ -43,6 +43,10 @@ MAX_RULES = 100
 _MAX_RULE_LEN = 64
 _RULE_RE = re.compile(r"^[a-z0-9_]+\*?$")
 
+# Sentinel rule returned by ToolPolicyStore.check_tool() when the policy file
+# is corrupt and the store is in fail-closed deny-all mode.
+CORRUPT_POLICY_SENTINEL = "<corrupt-policy>"
+
 
 def is_valid_pattern(rule: str) -> bool:
     """True when ``rule`` is a well-formed exact-name or prefix rule."""
@@ -57,12 +61,17 @@ def validate_patterns(rules: List[str]) -> List[str]:
     """Normalize + validate a rule list; raises ValueError on a bad entry.
 
     Strips whitespace, drops empty lines, de-duplicates preserving first
-    occurrence, and caps the list at MAX_RULES.
+    occurrence, and caps the list at MAX_RULES. Non-string entries are
+    rejected with ValueError rather than silently ignored.
     """
     cleaned: List[str] = []
     seen = set()
     for raw in rules:
-        rule = raw.strip() if isinstance(raw, str) else ""
+        if not isinstance(raw, str):
+            raise ValueError(
+                f"Invalid tool rule {raw!r}: rule entries must be strings."
+            )
+        rule = raw.strip()
         if not rule:
             continue
         if not is_valid_pattern(rule):
@@ -102,11 +111,10 @@ class ToolPolicyStore:
     """Thread-safe JSON-backed store for the global (admin) rule layer.
 
     Persistence mirrors :class:`src.users.UserStore` (atomic
-    mkstemp -> fsync -> os.replace). A missing file is an empty policy; a
-    corrupt file logs and starts empty — an unreadable GLOBAL policy must not
-    take the whole service down the way an unreadable account store would
-    (that file fails closed at boot by design; this one gates an optional
-    feature).
+    mkstemp -> fsync -> os.replace). A missing file is an empty policy; an
+    unreadable, malformed, or invalid existing file logs an error and enters
+    fail-closed mode (``is_corrupt() == True``, denying all tools via
+    :meth:`check_tool`) until an admin repairs it via :meth:`set_patterns`.
     """
 
     def __init__(self, file_path: str):
@@ -171,7 +179,8 @@ class ToolPolicyStore:
                 e,
             )
 
-    def _save_atomic(self) -> None:
+    def _save_atomic(self, patterns: Optional[List[str]] = None) -> None:
+        to_save = self._patterns if patterns is None else patterns
         dir_name = os.path.dirname(self.file_path)
         if dir_name:
             os.makedirs(dir_name, exist_ok=True)
@@ -180,7 +189,7 @@ class ToolPolicyStore:
         )
         try:
             with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
-                json.dump({"disabled_tool_patterns": self._patterns}, f, indent=2)
+                json.dump({"disabled_tool_patterns": to_save}, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(temp_path, 0o600)
@@ -199,6 +208,17 @@ class ToolPolicyStore:
         with self._lock:
             return self._corrupt
 
+    def check_tool(self, tool_name: str) -> Optional[str]:
+        """Return the matching deny rule for ``tool_name``, or None if allowed.
+
+        Fails closed when the policy store is corrupt by returning
+        :data:`CORRUPT_POLICY_SENTINEL`.
+        """
+        with self._lock:
+            if self._corrupt:
+                return CORRUPT_POLICY_SENTINEL
+            return matching_rule(tool_name, self._patterns)
+
     def get_patterns(self) -> List[str]:
         """The global rules as a copy (callers never mutate store state)."""
         with self._lock:
@@ -211,8 +231,9 @@ class ToolPolicyStore:
         """
         validated = validate_patterns(patterns)
         with self._lock:
-            self._patterns = validated
-            self._save_atomic()
+            snapshot = list(validated)
+            self._save_atomic(snapshot)
+            self._patterns = snapshot
             self._corrupt = False
         logger.info("Global tool rules updated: %d pattern(s)", len(validated))
         return list(validated)

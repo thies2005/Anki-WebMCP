@@ -10,6 +10,8 @@ _MAX_FIELDS_PER_NOTE = 50
 _MAX_FIELD_NAME_CHARS = 100
 _MAX_FIELD_VALUE_BYTES = 256 * 1024
 _MAX_TOTAL_NOTE_FIELD_BYTES = 1024 * 1024
+_MAX_ADD_NOTES_BATCH_BYTES = 16 * 1024 * 1024
+_FORBIDDEN_MEDIA_CHARS = frozenset('?*:<>"|')
 
 
 def _validate_note_fields_dict(v: Dict[str, str], *, empty_message: str) -> Dict[str, str]:
@@ -126,6 +128,17 @@ class AddNotesInput(BaseModel):
             raise ValueError("At least one note must be provided.")
         if len(v) > 250:
             raise ValueError("Batch note creation is limited to 250 notes per request.")
+        total_bytes = 0
+        for note in v:
+            total_bytes += len(note.deck_name.encode("utf-8")) + len(note.note_type.encode("utf-8"))
+            for fname, fval in note.fields.items():
+                total_bytes += len(fname.encode("utf-8")) + len(fval.encode("utf-8"))
+            for tag in note.tags:
+                total_bytes += len(tag.encode("utf-8"))
+            if total_bytes > _MAX_ADD_NOTES_BATCH_BYTES:
+                raise ValueError(
+                    f"Total batch size exceeds the {_MAX_ADD_NOTES_BATCH_BYTES // (1024 * 1024)} MiB limit."
+                )
         return v
 
 
@@ -144,7 +157,12 @@ class UpdateNoteFieldsInput(BaseModel):
 
 class SearchNotesInput(BaseModel):
     """Input parameters for search_notes tool."""
-    query: str = Field(..., description="Anki search query string, e.g. 'deck:Default' or 'tag:vocab'")
+    query: str = Field(..., max_length=2000, description="Anki search query string, e.g. 'deck:Default' or 'tag:vocab'")
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, v: str) -> str:
+        return _reject_control_chars(v, "Query")
     limit: int = Field(50, ge=1, le=500, description="Max notes to return (1-500, default 50)")
     offset: int = Field(0, ge=0, description="Pagination offset index (default 0)")
     fields: Optional[List[str]] = Field(
@@ -370,9 +388,7 @@ class DeleteNotesInput(_IdListInput):
 class GetNotesInput(_IdListInput):
     """Input parameters for get_notes tool (batch, read-only get_note).
 
-    Capped tighter than the mutating id-list tools (200, not 500): every
-    requested note returns its full field set, so a batch response scales with
-    content, and clients hit response-size limits long before 500 notes.
+    Capped at 500 note IDs per request (matching the shared _IdListInput limit).
     """
     note_ids: List[int] = Field(..., description="Note IDs to fetch (1-500 per request)")
 
@@ -488,7 +504,42 @@ class _NoteTypeChangeInputBase(BaseModel):
 
     new_note_type: str = Field(..., min_length=1, max_length=100, description="Target note type name (must already exist)")
     note_ids: Optional[List[int]] = Field(None, description="Note IDs to change (1-2000 per request); mutually exclusive with query")
-    query: Optional[str] = Field(None, description="Anki search selecting the notes, e.g. 'note:Src3' or 'deck:Default'; mutually exclusive with note_ids")
+    query: Optional[str] = Field(None, max_length=2000, description="Anki search selecting the notes, e.g. 'note:Src3' or 'deck:Default'; mutually exclusive with note_ids")
+    # An empty dict normalizes to None (backend default mapping): "discard
+    # every field" is never a useful explicit request, and treating {} as
+    # "map positionally" keeps a half-typed call from becoming total data loss.
+    field_map: Optional[Dict[str, Optional[str]]] = Field(
+        None,
+        description="NEW field name -> OLD field name (or null to discard). Omitted: positional default; new fields not mentioned are discarded.",
+    )
+    template_map: Optional[Dict[str, Optional[str]]] = Field(
+        None,
+        description="NEW template name -> OLD template name (or null). Omitted: positional default; refused when either note type is a Cloze type.",
+    )
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _reject_control_chars(v, "Query")
+
+    @field_validator("field_map", "template_map")
+    @classmethod
+    def validate_mapping(cls, v: Optional[Dict[str, Optional[str]]]) -> Optional[Dict[str, Optional[str]]]:
+        if v is None or len(v) == 0:
+            return None
+        if len(v) > 50:
+            raise ValueError("Mapping is limited to 50 entries.")
+        for k, val in v.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError("Mapping keys must not be empty.")
+            _reject_control_chars(k, "Mapping key")
+            if val is not None:
+                if not isinstance(val, str):
+                    raise ValueError("Mapping values must be strings or null.")
+                _reject_control_chars(val, "Mapping value")
+        return v
 
     @field_validator("new_note_type")
     @classmethod
@@ -524,32 +575,9 @@ class _NoteTypeChangeInputBase(BaseModel):
 class PreviewNoteTypeChangeInput(_NoteTypeChangeInputBase):
     """Input parameters for preview_note_type_change (read-only)."""
 
-    # Same maps as the mutation (without confirm/idempotency_key): the preview
-    # must be able to resolve exactly what change_note_type would apply, not
-    # only the backend's positional default.
-    field_map: Optional[Dict[str, Optional[str]]] = Field(
-        None,
-        description="NEW field name -> OLD field name (or null to discard). Omitted: positional default; new fields not mentioned are discarded.",
-    )
-    template_map: Optional[Dict[str, Optional[str]]] = Field(
-        None,
-        description="NEW template name -> OLD template name (or null). Omitted: positional default; refused when either note type is a Cloze type.",
-    )
-
 
 class ChangeNoteTypeInput(_NoteTypeChangeInputBase):
     """Input parameters for change_note_type tool (destructive: snapshots first)."""
-    # An empty dict normalizes to None (backend default mapping): "discard
-    # every field" is never a useful explicit request, and treating {} as
-    # "map positionally" keeps a half-typed call from becoming total data loss.
-    field_map: Optional[Dict[str, Optional[str]]] = Field(
-        None,
-        description="NEW field name -> OLD field name (or null to discard). Omitted: positional default; new fields not mentioned are discarded.",
-    )
-    template_map: Optional[Dict[str, Optional[str]]] = Field(
-        None,
-        description="NEW template name -> OLD template name (or null). Omitted: positional default; refused when either note type is a Cloze type.",
-    )
     confirm: bool = Field(False, description="Must be true to actually change (run preview_note_type_change first; a pre-change-note-type snapshot is taken first)")
     idempotency_key: Optional[str] = Field(
         None,
@@ -578,6 +606,7 @@ class FindAndReplaceInput(BaseModel):
     )
     query: Optional[str] = Field(
         None,
+        max_length=2000,
         description="Anki search selecting the notes to edit, e.g. 'deck:Default' or 'tag:vocab'; mutually exclusive with note_ids",
     )
     regex: bool = Field(False, description="Treat search (and $N references in replacement) as a regular expression")
@@ -599,6 +628,13 @@ class FindAndReplaceInput(BaseModel):
         max_length=256,
         description="Optional unique key to prevent duplicate execution on network retries",
     )
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _reject_control_chars(v, "Query")
 
     @field_validator("search", "replacement")
     @classmethod
@@ -641,10 +677,16 @@ class FindDuplicatesInput(BaseModel):
     )
     search: str = Field(
         "",
+        max_length=2000,
         description="Optional Anki query prefilter narrowing which notes are examined, e.g. 'deck:Default'",
     )
     limit: int = Field(100, ge=1, le=500, description="Max duplicate groups to return (1-500, default 100)")
     offset: int = Field(0, ge=0, description="Pagination offset over the groups (default 0)")
+
+    @field_validator("search")
+    @classmethod
+    def validate_search(cls, v: str) -> str:
+        return _reject_control_chars(v, "Search query")
 
     @field_validator("field_name")
     @classmethod
@@ -768,6 +810,8 @@ class AddNoteTypeFieldInput(BaseModel):
     field_name: str = Field(..., min_length=1, max_length=100, description="Name of the new field (must not already exist)")
     position: Optional[int] = Field(
         None,
+        ge=0,
+        le=1000,
         description="0-based insertion position; omit (or the field count) appends the field at the end",
     )
 
@@ -821,7 +865,7 @@ class RepositionNoteTypeFieldInput(BaseModel):
     """Input parameters for reposition_note_type_field tool."""
     note_type: str = Field(..., min_length=1, max_length=100, description="Existing note type name")
     field_name: str = Field(..., min_length=1, max_length=100, description="Existing field of the note type")
-    index: int = Field(..., description="New 0-based position for the field (0..field count - 1)")
+    index: int = Field(..., ge=0, le=1000, description="New 0-based position for the field (0..field count - 1)")
 
     @field_validator("note_type")
     @classmethod
@@ -835,6 +879,8 @@ class AddNoteTypeTemplateInput(BaseModel):
     template: TemplateInput = Field(..., description="The template to add (name must not already exist)")
     position: Optional[int] = Field(
         None,
+        ge=0,
+        le=1000,
         description="0-based insertion position; omit (or the template count) appends the template at the end",
     )
 
@@ -864,7 +910,7 @@ class RepositionNoteTypeTemplateInput(BaseModel):
     """Input parameters for reposition_note_type_template tool."""
     note_type: str = Field(..., min_length=1, max_length=100, description="Existing note type name")
     template_name: str = Field(..., min_length=1, max_length=5000, description="Existing template of the note type")
-    index: int = Field(..., description="New 0-based position for the template (0..template count - 1)")
+    index: int = Field(..., ge=0, le=1000, description="New 0-based position for the template (0..template count - 1)")
 
     @field_validator("note_type")
     @classmethod
@@ -922,9 +968,14 @@ class RestoreNoteTypeToStockInput(BaseModel):
 
 class FindCardsInput(BaseModel):
     """Input parameters for find_cards tool."""
-    query: str = Field(..., description="Anki card search query, e.g. 'deck:Default' or 'is:due'")
+    query: str = Field(..., max_length=2000, description="Anki card search query, e.g. 'deck:Default' or 'is:due'")
     limit: int = Field(50, ge=1, le=500, description="Max cards to return (1-500, default 50)")
     offset: int = Field(0, ge=0, description="Pagination offset index (default 0)")
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, v: str) -> str:
+        return _reject_control_chars(v, "Query")
 
 
 class GetCardInput(BaseModel):
@@ -1034,7 +1085,14 @@ class _CardSelectionInput(BaseModel):
     """
 
     card_ids: Optional[List[int]] = Field(None, description="Card IDs to affect (1-2000 per request); mutually exclusive with query")
-    query: Optional[str] = Field(None, description="Anki search selecting the cards, e.g. 'deck:Default' or 'is:due'; mutually exclusive with card_ids")
+    query: Optional[str] = Field(None, max_length=2000, description="Anki search selecting the cards, e.g. 'deck:Default' or 'is:due'; mutually exclusive with card_ids")
+
+    @field_validator("query")
+    @classmethod
+    def validate_query(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _reject_control_chars(v, "Query")
 
     @field_validator("card_ids")
     @classmethod
@@ -1079,7 +1137,7 @@ class UnburyCardsInput(_CardSelectionInput):
 
 class RepositionNewCardsInput(_CardSelectionInput):
     """Input parameters for reposition_new_cards tool."""
-    start: int = Field(..., ge=0, description="Queue position the renumbering starts from (becomes new cards' due)")
+    start: int = Field(..., ge=0, le=2**31 - 1, description="Queue position the renumbering starts from (becomes new cards' due)")
     step: int = Field(..., ge=1, le=9999, description="Position increment between consecutive new cards")
     randomize: bool = Field(False, description="Assign the positions in random order instead of selection order")
     shift_existing: bool = Field(False, description="Also shift other new cards that occupy the target positions")
@@ -1098,6 +1156,8 @@ def validate_media_filename(name: str) -> str:
         raise ValueError("Media filename must be a single path segment (no '/' or '\\').")
     if name in (".", ".."):
         raise ValueError("Media filename must not be '.' or '..'.")
+    if any(ch in _FORBIDDEN_MEDIA_CHARS for ch in name):
+        raise ValueError("Media filename must not contain any of: ? * : < > | \"")
     return _reject_control_chars(name, "Media filename")
 
 
