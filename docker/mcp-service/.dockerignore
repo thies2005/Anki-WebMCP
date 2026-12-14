@@ -10,6 +10,12 @@ tests/
 .github/
 .env
 .env.*
+*.key
+*.pem
+*.token
+*.anki2
+users.json
+.session_secret
 *.md
 .audit-skill-cache/
 .playwright-mcp/
