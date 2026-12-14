@@ -308,15 +308,17 @@ async def test_get_collection_stats(env):
     stats = await stats_tools.get_collection_stats(reg, "alice")
     assert stats["cards_reviewed_today"] == 0  # fresh collection, nothing reviewed
     assert stats["deck_count"] == 2
-    assert set(stats["summary"]) == {"total_new", "total_learn", "total_review", "total_cards"}
+    assert set(stats["summary"]) == {"total_new", "total_learn", "total_review", "total_suspended", "total_buried", "total_cards"}
     assert stats["summary"]["total_new"] == 2  # fresh cards are queue 0
     assert stats["summary"]["total_learn"] == 0
     assert stats["summary"]["total_review"] == 0
+    assert stats["summary"]["total_suspended"] == 0
+    assert stats["summary"]["total_buried"] == 0
     assert stats["summary"]["total_cards"] == 2
     deck_names = {d["name"] for d in stats["decks"]}
     assert deck_names == {"Default", "Deep"}
     for deck in stats["decks"]:
-        assert set(deck) == {"deck_id", "name", "new_count", "learn_count", "review_count", "total_in_deck"}
+        assert set(deck) == {"deck_id", "name", "new_count", "learn_count", "review_count", "suspended_count", "buried_count", "total_in_deck"}
         assert deck["total_in_deck"] == 1
         assert deck["new_count"] == 1
 
