@@ -14,6 +14,7 @@ STRINGS at the storage layer while ``note.tags`` is a List[str] property;
 
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import regex as regex_mod
@@ -199,14 +200,20 @@ def _is_first_field_duplicate(col, model, deck_name: str, fields: Dict[str, str]
     # survives field names AND values containing spaces, quotes, and colons
     # (probed against the wheel: ``Field:"value"`` silently misses when the
     # field name has a space, and ``"Field":"value"`` is a SearchError).
+    # None when the deck does not exist yet (it is only created in pass 2);
+    # no card can sit in a nonexistent deck, so return early without searching.
+    target_did = col.decks.id_for_name(deck_name)
+    if target_did is None:
+        return False
     query = (
         f'deck:"{_escape_search_term(deck_name)}" '
         f'"{_escape_search_term(first_field_name)}:{_escape_exact_search_term(value)}"'
     )
-    # None when the deck does not exist yet (it is only created in pass 2);
-    # no card can then sit in it, so the deck check below rejects everything.
-    target_did = col.decks.id_for_name(deck_name)
-    for cid in col.find_notes(query):
+    try:
+        candidate_ids = col.find_notes(query)
+    except (InvalidInput, SearchError):
+        return False
+    for cid in candidate_ids:
         cand_note = _get_note_or_none(col, cid)
         if cand_note is None:
             # Vanished between find_notes and the read (phantom candidate).
@@ -236,6 +243,18 @@ def _add_notes_impl(col, notes: List[NoteInput], allow_duplicates: bool) -> Dict
     # would both pass it and be silently created; the seen-set closes that gap.
     seen: set = set()
     for idx, n in enumerate(notes):
+        deck_cleaned = (n.deck_name or "").strip()
+        if not deck_cleaned or any(not seg.strip() for seg in deck_cleaned.split("::")):
+            raise CollectionToolError(
+                f"Note index {idx}: invalid deck name {n.deck_name!r}; deck name must not be empty."
+            )
+        existing_did = col.decks.id_for_name(deck_cleaned)
+        if existing_did is not None:
+            deck_dict = col.decks.get(existing_did, default=False)
+            if deck_dict and deck_dict.get("dyn"):
+                raise CollectionToolError(
+                    f"Note index {idx}: cannot add notes to filtered (dynamic) deck {deck_cleaned!r}."
+                )
         model = col.models.by_name(n.note_type)
         if model is None:
             available = sorted(m.name for m in col.models.all_names_and_ids())
@@ -378,6 +397,23 @@ async def update_note_fields(
     )
 
 
+def _validate_and_clean_tags(tags: List[str]) -> List[str]:
+    """Strip tags and reject empty or whitespace-containing tag names."""
+    cleaned: List[str] = []
+    for raw_tag in tags:
+        stripped = raw_tag.strip()
+        if not stripped:
+            raise CollectionToolError("Tags must not be empty or whitespace-only.")
+        if any(ch.isspace() for ch in stripped):
+            raise CollectionToolError(
+                f"Invalid tag {raw_tag!r}: tags must not contain whitespace."
+            )
+        cleaned.append(stripped)
+    if not cleaned:
+        raise CollectionToolError("At least one tag must be provided.")
+    return cleaned
+
+
 async def add_tags(
     sync_manager: SyncManager,
     registry,
@@ -386,8 +422,9 @@ async def add_tags(
     tags: List[str],
 ) -> MutationResponse:
     """Add tags to one or more notes with existence pre-verification."""
-    logger.info("Executing add_tags for %r over %d notes: %s", username, len(note_ids), tags)
-    tags_string = " ".join([t.strip() for t in tags if t.strip()])
+    cleaned_tags = _validate_and_clean_tags(tags)
+    logger.info("Executing add_tags for %r over %d notes: %s", username, len(note_ids), cleaned_tags)
+    tags_string = " ".join(cleaned_tags)
 
     def _tag(col) -> Dict[str, Any]:
         # Verify note existence up front: bulk_add silently ignores unknown
@@ -399,7 +436,7 @@ async def add_tags(
         col.tags.bulk_add(note_ids, tags_string)
         return {
             "note_ids": note_ids,
-            "tags_added": tags,
+            "tags_added": cleaned_tags,
         }
 
     async def _mutation() -> Dict[str, Any]:
@@ -470,8 +507,9 @@ async def remove_tags(
     tags: List[str],
 ) -> MutationResponse:
     """Remove tags from one or more notes with existence pre-verification."""
-    logger.info("Executing remove_tags for %r over %d notes: %s", username, len(note_ids), tags)
-    tags_string = " ".join(tags)
+    cleaned_tags = _validate_and_clean_tags(tags)
+    logger.info("Executing remove_tags for %r over %d notes: %s", username, len(note_ids), cleaned_tags)
+    tags_string = " ".join(cleaned_tags)
 
     def _untag(col) -> Dict[str, Any]:
         # Verify note existence up front: bulk_remove silently ignores
@@ -482,7 +520,7 @@ async def remove_tags(
         col.tags.bulk_remove(note_ids, tags_string)
         return {
             "note_ids": note_ids,
-            "tags_removed": tags,
+            "tags_removed": cleaned_tags,
         }
 
     async def _mutation() -> Dict[str, Any]:
@@ -533,6 +571,18 @@ async def create_note_type(
     fields); explicit templates are used verbatim.
     """
     logger.info("Executing create_note_type for %r: %r (%d field(s))", username, name, len(fields))
+    if not fields or any(not f or not f.strip() for f in fields):
+        raise CollectionToolError("Note type fields must be non-empty.")
+    if len(set(fields)) != len(fields):
+        raise CollectionToolError("Note type field names must be unique.")
+    if templates is not None:
+        if len(templates) == 0:
+            raise CollectionToolError("templates must not be empty; omit templates for the default template.")
+        tmpl_names = [t.name for t in templates]
+        if any(not tn or not tn.strip() for tn in tmpl_names):
+            raise CollectionToolError("Template names must be non-empty.")
+        if len(set(tmpl_names)) != len(tmpl_names):
+            raise CollectionToolError("Template names must be unique within a note type.")
     if templates is None and len(fields) < 2:
         raise CollectionToolError(
             "The default template renders the first two fields; provide at least 2 fields "
@@ -642,6 +692,11 @@ def _resolve_note_selection(
     # Dedupe preserving order: a repeated ID would inflate the changed count
     # and reappear twice in reports. Chunk IN-queries for SQLite param limits (#33).
     nids = list(dict.fromkeys(int(nid) for nid in note_ids))
+    if max_query_results is not None and len(nids) > max_query_results:
+        raise CollectionToolError(
+            f"Selection contains {len(nids)} notes, exceeding the per-request "
+            f"limit of {max_query_results}; split into smaller batches."
+        )
     found: Dict[int, int] = {}
     for start in range(0, len(nids), _QUERY_CHUNK):
         chunk = nids[start : start + _QUERY_CHUNK]
@@ -914,6 +969,7 @@ async def change_note_type(
 _FIND_AND_REPLACE_MAX_REGEX_CHARS = 500
 _FIND_AND_REPLACE_MAX_NOTES = 2000
 _FIND_AND_REPLACE_REGEX_TIMEOUT_SECONDS = 0.5
+_FIND_AND_REPLACE_REGEX_DEADLINE_SECONDS = 5.0
 
 
 async def find_and_replace(
@@ -966,6 +1022,7 @@ async def find_and_replace(
             matched_notes = 0
             total_matches = 0
             sample_nids: List[int] = []
+            deadline = time.monotonic() + _FIND_AND_REPLACE_REGEX_DEADLINE_SECONDS
             for nid in nids:
                 note = col.get_note(nid)
                 note_hits = 0
@@ -973,9 +1030,19 @@ async def find_and_replace(
                     if field_name is not None and fname != field_name:
                         continue
                     if compiled is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise CollectionToolError(
+                                "find_and_replace regular expression preview timed out "
+                                "(cumulative time budget exceeded)."
+                            )
                         try:
                             matches = compiled.findall(
-                                val, timeout=_FIND_AND_REPLACE_REGEX_TIMEOUT_SECONDS
+                                val,
+                                timeout=min(
+                                    _FIND_AND_REPLACE_REGEX_TIMEOUT_SECONDS,
+                                    max(0.01, remaining),
+                                ),
                             )
                         except TimeoutError as exc:
                             raise CollectionToolError(

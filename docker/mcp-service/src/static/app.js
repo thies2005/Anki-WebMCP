@@ -30,10 +30,12 @@
         }
       }, 2000);
     } else {
-      var orig = btn.textContent;
+      if (!btn.dataset.origLabel) {
+        btn.dataset.origLabel = btn.textContent || "";
+      }
       btn.textContent = "Copied!";
       window.setTimeout(function () {
-        btn.textContent = orig;
+        btn.textContent = btn.dataset.origLabel;
       }, 2000);
     }
   }
@@ -62,6 +64,17 @@
     el.textContent = tpl.replaceAll("__ORIGIN__", origin);
   });
 
+  // Pending-state helper for slow POST forms (UX-05).
+  function markFormPending(form) {
+    var label = form.getAttribute("data-pending-label");
+    if (!label) return;
+    form.setAttribute("aria-busy", "true");
+    form.querySelectorAll('button[type="submit"], button:not([type])').forEach(function (btn) {
+      btn.disabled = true;
+      btn.textContent = label;
+    });
+  }
+
   // Native <dialog> confirmation for high-impact POST actions.
   var dialog = document.getElementById("confirm-dialog");
   if (dialog && typeof dialog.showModal === "function") {
@@ -74,6 +87,8 @@
     document.querySelectorAll("form[data-confirm-message]").forEach(function (form) {
       form.addEventListener("submit", function (ev) {
         if (form.dataset.confirmed === "1") {
+          delete form.dataset.confirmed;
+          markFormPending(form);
           return;
         }
         ev.preventDefault();
@@ -83,6 +98,10 @@
         if (dlgOk) dlgOk.textContent = form.getAttribute("data-confirm-cta") || "Confirm";
         dialog.showModal();
       });
+    });
+
+    dialog.addEventListener("close", function () {
+      pendingForm = null;
     });
 
     if (dlgCancel) {
@@ -98,15 +117,49 @@
         dialog.close();
         if (form) {
           form.dataset.confirmed = "1";
+          markFormPending(form);
           form.submit();
+          delete form.dataset.confirmed;
         }
       });
     }
   }
 
-  // Deck tree filter and expand/collapse controls.
+  // Non-confirm slow forms also show pending state and prevent double submit.
+  document.querySelectorAll("form[data-pending-label]:not([data-confirm-message])").forEach(function (form) {
+    form.addEventListener("submit", function (ev) {
+      if (ev.defaultPrevented) return;
+      markFormPending(form);
+    });
+  });
+
+  // Prevent leaf deck <details> from toggling open/closed.
+  document.querySelectorAll(".decknode.leaf > summary").forEach(function (summary) {
+    summary.addEventListener("click", function (ev) {
+      ev.preventDefault();
+    });
+  });
+
+  // Deck tree filter and expand/collapse controls (UX-02).
   var deckFilter = document.getElementById("deck-filter");
+  var deckFilterEmpty = document.getElementById("deck-filter-empty");
   var deckNodes = Array.prototype.slice.call(document.querySelectorAll(".decknode"));
+
+  function getDeckFullPath(node) {
+    var attr = node.getAttribute("data-deck-path");
+    if (attr) return attr;
+    var parts = [];
+    var cur = node;
+    while (cur) {
+      if (cur.classList && cur.classList.contains("decknode")) {
+        var nameEl = cur.querySelector(":scope > summary .deckname, :scope > .deckrow .deckname");
+        if (nameEl) parts.unshift(nameEl.textContent || "");
+      }
+      cur = cur.parentElement;
+    }
+    return parts.join("::");
+  }
+
   if (deckFilter && deckNodes.length > 0) {
     deckFilter.addEventListener("input", function () {
       var q = deckFilter.value.trim().toLowerCase();
@@ -114,29 +167,43 @@
         deckNodes.forEach(function (node) {
           node.classList.remove("hidden");
         });
+        if (deckFilterEmpty) deckFilterEmpty.classList.add("hidden");
         return;
       }
-      // Reveal nodes matching query OR having matching descendants.
+      // Reveal nodes matching query, their ancestors, AND descendants of matched parents.
       deckNodes.forEach(function (node) {
-        var nameEl = node.querySelector(":scope > summary .deckname");
-        var text = nameEl ? nameEl.textContent.toLowerCase() : "";
-        var matchSelf = text.indexOf(q) !== -1;
+        var fullPath = getDeckFullPath(node).toLowerCase();
+        var matchSelf = fullPath.indexOf(q) !== -1;
         node.dataset.matchSelf = matchSelf ? "1" : "0";
         node.classList.add("hidden");
       });
+      var visibleCount = 0;
       deckNodes.forEach(function (node) {
         if (node.dataset.matchSelf === "1") {
           node.classList.remove("hidden");
+          visibleCount += 1;
+          // Reveal descendants of matched parent nodes.
+          var descendants = node.querySelectorAll(".decknode");
+          if (descendants.length > 0 && !node.classList.contains("leaf")) {
+            node.open = true;
+          }
+          descendants.forEach(function (child) {
+            child.classList.remove("hidden");
+          });
+          // Reveal and open ancestor nodes.
           var cur = node.parentElement;
           while (cur) {
             if (cur.classList && cur.classList.contains("decknode")) {
               cur.classList.remove("hidden");
-              cur.open = true;
+              if (!cur.classList.contains("leaf")) cur.open = true;
             }
             cur = cur.parentElement;
           }
         }
       });
+      if (deckFilterEmpty) {
+        deckFilterEmpty.classList.toggle("hidden", visibleCount > 0);
+      }
     });
   }
 
@@ -172,14 +239,23 @@
     pwConfirm.addEventListener("input", syncPwValidity);
   }
 
-  // Tool rules preset buttons and interactive tool toggles synced to #patterns.
+  // Tool rules preset buttons and interactive tool toggles synced to #patterns (UX-03, UX-L2).
   var patternsBox = document.getElementById("patterns");
   if (patternsBox) {
+    var initialPatternsValue = patternsBox.value;
+    var dirtyIndicator = document.getElementById("patterns-dirty");
+
     var readLines = function () {
       return patternsBox.value
         .split(/\r?\n/)
         .map(function (s) { return s.trim(); })
         .filter(Boolean);
+    };
+    var updateDirtyState = function () {
+      if (dirtyIndicator) {
+        var isDirty = patternsBox.value !== initialPatternsValue;
+        dirtyIndicator.classList.toggle("hidden", !isDirty);
+      }
     };
     var writeLines = function (lines) {
       var seen = {};
@@ -193,19 +269,45 @@
       patternsBox.value = uniq.join("\n");
       syncToggleButtons();
     };
+    var matchWildcardRule = function (toolName, lines) {
+      for (var i = 0; i < lines.length; i++) {
+        var pat = lines[i];
+        if (pat.endsWith("*") && toolName.startsWith(pat.slice(0, -1))) {
+          return pat;
+        }
+      }
+      return null;
+    };
     var toggleButtons = Array.prototype.slice.call(document.querySelectorAll("[data-tool-toggle]"));
     var syncToggleButtons = function () {
-      var active = new Set(readLines());
+      var lines = readLines();
+      var active = new Set(lines);
       toggleButtons.forEach(function (btn) {
         var name = btn.getAttribute("data-tool-toggle");
-        var isOff = active.has(name);
+        var exactOff = active.has(name);
+        var wildcardRule = exactOff ? null : matchWildcardRule(name, lines);
+        var isOff = exactOff || wildcardRule !== null;
         btn.setAttribute("aria-pressed", isOff ? "true" : "false");
-        btn.textContent = isOff ? "Unstage enable" : "Stage disable";
+        if (exactOff) {
+          btn.disabled = false;
+          btn.textContent = "Unstage enable";
+          btn.removeAttribute("title");
+        } else if (wildcardRule !== null) {
+          btn.disabled = true;
+          btn.textContent = "Matched by " + wildcardRule;
+          btn.title = "Matched by wildcard rule " + wildcardRule + " in the rules box above.";
+        } else {
+          btn.disabled = false;
+          btn.textContent = "Stage disable";
+          btn.removeAttribute("title");
+        }
       });
+      updateDirtyState();
     };
 
     toggleButtons.forEach(function (btn) {
       btn.addEventListener("click", function () {
+        if (btn.disabled) return;
         var name = btn.getAttribute("data-tool-toggle");
         var lines = readLines();
         if (lines.indexOf(name) !== -1) {

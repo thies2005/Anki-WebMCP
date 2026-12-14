@@ -1,8 +1,12 @@
 # Environment & secrets
 .env
+.env.*
+!.env.example
 *.env
 *.key
 *.token
+.session_secret
+initial-admin-password.txt
 
 # Python & venvs
 __pycache__/
@@ -25,6 +29,10 @@ htmlcov/
 /config/
 *.db-journal
 *.anki2
+*.anki2-wal
+*.anki2-shm
+*.colpkg
+*.apkg
 
 # OS artifacts
 .DS_Store

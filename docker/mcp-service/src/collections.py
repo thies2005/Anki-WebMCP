@@ -57,12 +57,14 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import io
 import json
 import logging
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -167,8 +169,10 @@ def _load_zstd_decompress():
 _zstd_decompress = _load_zstd_decompress()
 
 
-def _zstd_decompress_stream(fh: Any, max_bytes: int, member_name: str = "collection.anki21b") -> bytes:
-    """Streamingly decompress a zstd member, aborting if output exceeds ``max_bytes``."""
+def _zstd_decompress_stream_to_file(
+    fh: Any, out_fh: Any, max_bytes: int, member_name: str = "collection.anki21b"
+) -> int:
+    """Streamingly decompress a zstd member into ``out_fh``, aborting above ``max_bytes``."""
     _chunk_size = 65536
     try:
         from compression import zstd
@@ -177,7 +181,7 @@ def _zstd_decompress_stream(fh: Any, max_bytes: int, member_name: str = "collect
 
     if zstd is not None:
         decompressor = zstd.ZstdDecompressor()
-        out = bytearray()
+        written = 0
         while True:
             chunk = fh.read(_chunk_size)
             if not chunk:
@@ -186,28 +190,31 @@ def _zstd_decompress_stream(fh: Any, max_bytes: int, member_name: str = "collect
                 raise ValueError(
                     f"Trailing garbage after zstd stream in {member_name!r}"
                 )
-            remaining = max_bytes - len(out) + 1
+            remaining = min(_chunk_size, max_bytes - written + 1)
             piece = decompressor.decompress(chunk, max_length=remaining)
-            out.extend(piece)
-            if len(out) > max_bytes:
-                raise ValueError(
-                    f"Decompressed {member_name!r} exceeds the {max_bytes}-byte restore cap"
-                )
-            while not decompressor.eof and not decompressor.needs_input:
-                remaining = max_bytes - len(out) + 1
-                more = decompressor.decompress(b"", max_length=remaining)
-                if not more:
-                    break
-                out.extend(more)
-                if len(out) > max_bytes:
+            if piece:
+                written += len(piece)
+                if written > max_bytes:
                     raise ValueError(
                         f"Decompressed {member_name!r} exceeds the {max_bytes}-byte restore cap"
                     )
+                out_fh.write(piece)
+            while not decompressor.eof and not decompressor.needs_input:
+                remaining = min(_chunk_size, max_bytes - written + 1)
+                more = decompressor.decompress(b"", max_length=remaining)
+                if not more:
+                    break
+                written += len(more)
+                if written > max_bytes:
+                    raise ValueError(
+                        f"Decompressed {member_name!r} exceeds the {max_bytes}-byte restore cap"
+                    )
+                out_fh.write(more)
         if not decompressor.eof or decompressor.unused_data:
             raise ValueError(
                 f"Truncated, empty, or trailing-data zstd stream in {member_name!r}"
             )
-        return bytes(out)
+        return written
 
     try:
         import zstandard
@@ -217,21 +224,22 @@ def _zstd_decompress_stream(fh: Any, max_bytes: int, member_name: str = "collect
         ) from e
 
     dctx = zstandard.ZstdDecompressor()
-    out = bytearray()
+    written = 0
     try:
         with dctx.stream_reader(
             fh, read_size=_chunk_size, read_across_frames=False, closefd=False
         ) as reader:
             while True:
-                to_read = min(_chunk_size, max_bytes - len(out) + 1)
+                to_read = min(_chunk_size, max_bytes - written + 1)
                 chunk = reader.read(to_read)
                 if not chunk:
                     break
-                out.extend(chunk)
-                if len(out) > max_bytes:
+                written += len(chunk)
+                if written > max_bytes:
                     raise ValueError(
                         f"Decompressed {member_name!r} exceeds the {max_bytes}-byte restore cap"
                     )
+                out_fh.write(chunk)
         if fh.read(1):
             raise ValueError(
                 f"Trailing garbage after zstd stream in {member_name!r}"
@@ -240,9 +248,16 @@ def _zstd_decompress_stream(fh: Any, max_bytes: int, member_name: str = "collect
         raise
     except Exception as e:
         raise ValueError(f"Invalid zstd stream in {member_name!r}: {e}") from e
-    if not out:
+    if written == 0:
         raise ValueError(f"Empty or truncated zstd stream in {member_name!r}")
-    return bytes(out)
+    return written
+
+
+def _zstd_decompress_stream(fh: Any, max_bytes: int, member_name: str = "collection.anki21b") -> bytes:
+    """Streamingly decompress a zstd member into bytes, aborting above ``max_bytes``."""
+    buf = io.BytesIO()
+    _zstd_decompress_stream_to_file(fh, buf, max_bytes, member_name)
+    return buf.getvalue()
 
 
 def _validate_sync_redirect(new_endpoint: str, initial_endpoint: Optional[str]) -> str:
@@ -418,8 +433,10 @@ def _check_backup_reason(reason: str) -> str:
     return reason
 
 
-def _read_collection_member(path: str) -> bytes:
-    """Return the SQLite collection bytes stored inside a .colpkg backup.
+def _extract_collection_member_to_file(
+    path: str, out_fh: Any, max_bytes: int = _MAX_RESTORE_MEMBER_BYTES
+) -> int:
+    """Stream the SQLite collection stored inside a .colpkg backup to ``out_fh``.
 
     Verified against the pinned wheel (26.9.3): ``create_backup`` writes the
     NEW colpkg layout — the real database is the zstd-compressed
@@ -430,24 +447,32 @@ def _read_collection_member(path: str) -> bytes:
     exists. Legacy packages (older wheels) carry the raw database in
     ``collection.anki2`` instead. Exactly one member is read directly —
     never ``extractall`` — so a crafted zip cannot write outside the target
-    directory (zip-slip), and the read itself is byte-bounded so a planted
-    bomb-sized member is rejected instead of buffered.
+    directory (zip-slip), and the streamed copy is byte-bounded so a planted
+    bomb-sized member is rejected without buffering in memory.
     """
+    _chunk_size = 65536
 
-    def _bounded_read(archive: "zipfile.ZipFile", name: str) -> bytes:
+    def _bounded_copy(archive: "zipfile.ZipFile", name: str) -> int:
         info = archive.getinfo(name)
-        if info.file_size > _MAX_RESTORE_MEMBER_BYTES or info.compress_size > _MAX_RESTORE_MEMBER_BYTES:
+        if info.file_size > max_bytes or info.compress_size > max_bytes:
             raise ValueError(
                 f"Backup {os.path.basename(path)!r} member {name!r} declares "
                 f"{info.file_size} bytes, over the restore cap"
             )
+        written = 0
         with archive.open(name) as fh:
-            data = fh.read(_MAX_RESTORE_MEMBER_BYTES + 1)
-        if len(data) > _MAX_RESTORE_MEMBER_BYTES:
-            raise ValueError(
-                f"Backup {os.path.basename(path)!r} member {name!r} exceeds the restore cap"
-            )
-        return data
+            while True:
+                to_read = min(_chunk_size, max_bytes - written + 1)
+                chunk = fh.read(to_read)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise ValueError(
+                        f"Backup {os.path.basename(path)!r} member {name!r} exceeds the restore cap"
+                    )
+                out_fh.write(chunk)
+        return written
 
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
@@ -460,51 +485,64 @@ def _read_collection_member(path: str) -> bytes:
                     "'zstandard' package (pip install zstandard)"
                 )
             info = archive.getinfo("collection.anki21b")
-            if info.file_size > _MAX_RESTORE_MEMBER_BYTES or info.compress_size > _MAX_RESTORE_MEMBER_BYTES:
+            if info.file_size > max_bytes or info.compress_size > max_bytes:
                 raise ValueError(
                     f"Backup {os.path.basename(path)!r} member 'collection.anki21b' declares "
                     f"{info.file_size} bytes, over the restore cap"
                 )
             with archive.open("collection.anki21b") as fh:
-                return _zstd_decompress_stream(fh, _MAX_RESTORE_MEMBER_BYTES, "collection.anki21b")
+                return _zstd_decompress_stream_to_file(fh, out_fh, max_bytes, "collection.anki21b")
         if "collection.anki2" in names:
-            return _bounded_read(archive, "collection.anki2")
+            return _bounded_copy(archive, "collection.anki2")
         raise ValueError(
             f"Backup {os.path.basename(path)!r} contains no collection database "
             "(expected a 'collection.anki21b' or 'collection.anki2' member)"
         )
 
 
-def _stage_restore(backup_path: str, staged_path: Path) -> None:
-    payload = _read_collection_member(backup_path)
-    with staged_path.open("wb") as staged:
-        staged.write(payload)
-        staged.flush()
-        os.fsync(staged.fileno())
-    staged_path.chmod(0o600)
+def _read_collection_member(path: str, max_bytes: int = _MAX_RESTORE_MEMBER_BYTES) -> bytes:
+    """Return the SQLite collection bytes stored inside a .colpkg backup."""
+    buf = io.BytesIO()
+    _extract_collection_member_to_file(path, buf, max_bytes=max_bytes)
+    return buf.getvalue()
 
-    # Read the staged file in isolation. SQLite must never recover or create a
-    # journal for the candidate being checked.
-    uri = f"{staged_path.resolve().as_uri()}?mode=ro&immutable=1"
-    error = f"Backup {os.path.basename(backup_path)!r} does not contain a valid Anki collection"
 
-    def compare_casefolded(left: str, right: str) -> int:
-        left, right = left.casefold(), right.casefold()
-        return (left > right) - (left < right)
-
+def _stage_restore(
+    backup_path: str, staged_path: Path, max_bytes: int = _MAX_RESTORE_MEMBER_BYTES
+) -> None:
     try:
-        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
-            # The wheel declares this collation. quick_check checks structure
-            # without verifying index order or UNIQUE constraints.
-            db.create_collation("unicase", compare_casefolded)
-            tables = db.execute(
-                "SELECT count(*) FROM sqlite_master "
-                "WHERE type = 'table' AND name IN ('col', 'notes', 'cards')"
-            ).fetchone()
-            if tables != (3,) or db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
-                raise ValueError(error)
-    except sqlite3.DatabaseError as exc:
-        raise ValueError(error) from exc
+        with staged_path.open("wb") as staged:
+            _extract_collection_member_to_file(backup_path, staged, max_bytes=max_bytes)
+            staged.flush()
+            os.fsync(staged.fileno())
+        staged_path.chmod(0o600)
+
+        # Read the staged file in isolation. SQLite must never recover or create a
+        # journal for the candidate being checked.
+        uri = f"{staged_path.resolve().as_uri()}?mode=ro&immutable=1"
+        error = f"Backup {os.path.basename(backup_path)!r} does not contain a valid Anki collection"
+
+        def compare_casefolded(left: str, right: str) -> int:
+            left, right = left.casefold(), right.casefold()
+            return (left > right) - (left < right)
+
+        try:
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+                # The wheel declares this collation. quick_check checks structure
+                # without verifying index order or UNIQUE constraints.
+                db.create_collation("unicase", compare_casefolded)
+                tables = db.execute(
+                    "SELECT count(*) FROM sqlite_master "
+                    "WHERE type = 'table' AND name IN ('col', 'notes', 'cards')"
+                ).fetchone()
+                if tables != (3,) or db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                    raise ValueError(error)
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(error) from exc
+    except Exception:
+        with contextlib.suppress(OSError):
+            staged_path.unlink(missing_ok=True)
+        raise
 
 
 @dataclass
@@ -557,6 +595,7 @@ class CollectionRegistry:
         self._idle_seconds = self.idle_timeout_minutes * 60.0
         self._users: Dict[str, _UserState] = {}
         self._registry_lock = asyncio.Lock()
+        self._shutting_down = False
         self._sync_semaphore = asyncio.Semaphore(self.max_concurrent_syncs)
         self._ledgers: Dict[str, IdempotencyLedger] = {}
         # IdempotencyLedger's constructor does a small file read; guard its
@@ -633,6 +672,14 @@ class CollectionRegistry:
         """
         db = getattr(col, "db", None)
         if db is not None and hasattr(db, "scalar"):
+            existing_tables: Optional[set] = None
+            if hasattr(db, "list"):
+                try:
+                    existing_tables = set(
+                        db.list("SELECT name FROM sqlite_master WHERE type='table'")
+                    )
+                except Exception:
+                    return True, "unable to verify unsynced state for sqlite_master"
             for table in (
                 "notes",
                 "cards",
@@ -642,11 +689,21 @@ class CollectionRegistry:
                 "deck_config",
                 "notetypes",
                 "templates",
+                "fields",
             ):
+                if existing_tables is not None and table not in existing_tables:
+                    continue
+                if existing_tables is not None:
+                    try:
+                        cols = set(db.list(f"SELECT name FROM pragma_table_info('{table}')"))
+                    except Exception:
+                        return True, f"unable to verify unsynced state for {table}"
+                    if "usn" not in cols:
+                        continue
                 try:
                     dirty_count = db.scalar(f"SELECT COUNT(*) FROM {table} WHERE usn = -1")
                 except Exception:
-                    continue
+                    return True, f"unable to verify unsynced state for {table}"
                 if dirty_count and int(dirty_count) > 0:
                     return True, f"{int(dirty_count)} unsynced row(s) in {table}"
         media = getattr(col, "media", None)
@@ -655,7 +712,7 @@ class CollectionRegistry:
                 if media.have_dirty():
                     return True, "unsynced local media changes"
             except Exception:
-                pass
+                return True, "unable to verify unsynced state for media"
         if db is None:
             mod = getattr(col, "mod", None)
             ls = getattr(col, "ls", None)
@@ -671,7 +728,7 @@ class CollectionRegistry:
         try:
             col.sync_media(auth)
         except Exception as exc:
-            logger.warning("Post-full-download media sync failed to start: %s", redact_string(str(exc)))
+            logger.warning("Post-full-download media sync failed to start: %r", redact_string(str(exc)))
             return
         status_fn = getattr(col, "media_sync_status", None)
         if status_fn is None:
@@ -708,27 +765,31 @@ class CollectionRegistry:
         return total_bytes, count
 
     def user_storage_bytes(self, username: str) -> int:
-        """Total regular-file bytes under ``users/<username>`` (symlinks skipped)."""
+        """Total regular-file bytes under ``users/<username>`` and ``ledgers/<username>`` (symlinks skipped)."""
         _check_username(username)
-        root = self._user_root(username)
-        if not os.path.isdir(root):
-            return 0
+        roots = (
+            self._user_root(username),
+            os.path.dirname(self._ledger_path(username)),
+        )
         total = 0
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            # Do not descend into symlinked subdirectories.
-            dirnames[:] = [
-                d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
-            ]
-            for fn in filenames:
-                fp = os.path.join(dirpath, fn)
-                if os.path.islink(fp):
-                    continue
-                try:
-                    st = os.lstat(fp)
-                    if os.path.isfile(fp):
-                        total += st.st_size
-                except OSError:
-                    continue
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                # Do not descend into symlinked subdirectories.
+                dirnames[:] = [
+                    d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+                ]
+                for fn in filenames:
+                    fp = os.path.join(dirpath, fn)
+                    if os.path.islink(fp):
+                        continue
+                    try:
+                        st = os.lstat(fp)
+                        if stat.S_ISREG(st.st_mode):
+                            total += st.st_size
+                    except OSError:
+                        continue
         return total
 
     # -- the access primitive -------------------------------------------------
@@ -880,9 +941,20 @@ class CollectionRegistry:
 
         new_col = await _collection_worker(Collection, self._collection_path(state.username))
 
+        shutting_down = False
         async with self._registry_lock:
-            state.col = new_col
-            state.last_used = time.time()
+            if self._shutting_down:
+                shutting_down = True
+            else:
+                state.col = new_col
+                state.last_used = time.time()
+
+        if shutting_down:
+            try:
+                await _collection_worker(new_col.close)
+            except Exception:
+                logger.warning("Failed to close collection for %r during shutdown", state.username, exc_info=True)
+            raise RuntimeError("CollectionRegistry is shutting down")
 
         return new_col
 
@@ -971,20 +1043,25 @@ class CollectionRegistry:
         closing that user's (already detached) handle.
         """
         async with self._registry_lock:
+            self._shutting_down = True
             pending: List[Tuple[_UserState, Collection]] = []
             for state in self._users.values():
                 if state.col is not None:
                     old_col = state.col
                     state.col = None
                     pending.append((state, old_col))
-        for state, old_col in pending:
-            try:
-                async with state.lock:
-                    await _collection_worker(old_col.close)
-            except Exception:
-                logger.warning("Failed to close collection for %r during shutdown", state.username, exc_info=True)
-        if pending:
-            logger.info("Closed %d open collection(s) at shutdown", len(pending))
+        try:
+            for state, old_col in pending:
+                try:
+                    async with state.lock:
+                        await _collection_worker(old_col.close)
+                except Exception:
+                    logger.warning("Failed to close collection for %r during shutdown", state.username, exc_info=True)
+            if pending:
+                logger.info("Closed %d open collection(s) at shutdown", len(pending))
+        finally:
+            async with self._registry_lock:
+                self._shutting_down = False
 
     async def drop_user(self, username: str) -> None:
         """Detach ALL serving state for ``username`` (user-deletion hook)."""
@@ -1164,7 +1241,17 @@ class CollectionRegistry:
             # overwrote an existing plain name): the newest surviving backup
             # reflects the current state. Only genuine backup names qualify —
             # a foreign file must never be returned as a backup handle.
-            existing = sorted((name for name in after if BACKUP_FILENAME_RE.fullmatch(name)), key=_key, reverse=True)
+            existing = sorted(
+                (
+                    name
+                    for name in after
+                    if BACKUP_FILENAME_RE.fullmatch(name)
+                    and not os.path.islink(os.path.join(backup_dir, name))
+                    and os.path.isfile(os.path.join(backup_dir, name))
+                ),
+                key=_key,
+                reverse=True,
+            )
             if not existing:
                 raise RuntimeError(f"No backup exists for user {username!r} and none was created")
             latest = existing[0]
@@ -1179,7 +1266,7 @@ class CollectionRegistry:
                 # protects it under the SAFETY cap instead of letting routine
                 # churn (which cannot evict SAFETY files) bury the only
                 # pre-delete state behind fresh pre-sync backups.
-                ts = time.strftime("%Y-%m-%d-%H.%M.%S", time.gmtime())
+                ts = time.strftime("%Y-%m-%d-%H.%M.%S", time.localtime())
                 target = f"backup-{ts}-{reason}.colpkg"
                 attempt = 2
                 while os.path.exists(os.path.join(backup_dir, target)):
@@ -1404,6 +1491,7 @@ class CollectionRegistry:
                     followup, server_media_usn = _plan_sync_followup(out)
                     user_chosen = False
                     auto_downloaded = False
+                    sync_warnings: List[str] = []
                     if followup == "error":
                         # FULL_SYNC: the server demands a direction. When no
                         # explicit direction was passed, consult
@@ -1486,7 +1574,16 @@ class CollectionRegistry:
                             self._record_full_download_timestamp(username, time.time())
                         # A full download replaces the local DB wholesale; clear
                         # stale idempotency entries and pull media to stay in sync.
-                        await self.ledger(username).clear()
+                        try:
+                            await _finish_before_cancel(asyncio.create_task(self.ledger(username).clear()))
+                        except Exception as ledger_exc:
+                            safe_ledger_err = redact_string(str(ledger_exc))
+                            logger.warning(
+                                "Failed to clear idempotency ledger for %r after full download: %r",
+                                username,
+                                safe_ledger_err,
+                            )
+                            sync_warnings.append("Failed to clear idempotency ledger after full download.")
                         await _collection_worker(self._finish_media_sync, col, auth)
                         mode_note = (
                             " with user-chosen direction"
@@ -1522,7 +1619,10 @@ class CollectionRegistry:
                         followup,
                         ", user-chosen" if user_chosen else "",
                     )
-                    return {"success": True, "output": output}
+                    ok_res: Dict[str, Any] = {"success": True, "output": output}
+                    if sync_warnings:
+                        ok_res["warnings"] = sync_warnings
+                    return ok_res
                 except Exception as exc:
                     safe_err = redact_string(str(exc))
                     result: Dict[str, Any] = {
@@ -1533,10 +1633,12 @@ class CollectionRegistry:
                     if step == "sync" and self._is_ambiguous_sync_failure(exc):
                         result["outcome_unknown"] = True
                         logger.error(
-                            "Network failure during sync_collection for %r; outcome unknown", username, exc_info=True
+                            "Network failure during sync_collection for %r; outcome unknown: %r",
+                            username,
+                            safe_err,
                         )
                     else:
-                        logger.error("Sync failed for %r at step %r: %s", username, step, safe_err)
+                        logger.error("Sync failed for %r at step %r: %r", username, step, safe_err)
                     return result
         finally:
             # Covers every exit of the locked body above — returns, backend
@@ -1585,15 +1687,22 @@ class CollectionRegistry:
 
         state = await self._get_state(username)
         async with state.lock:
+            backup_path = self.backup_path(username, filename)
+            if not os.path.isfile(backup_path):
+                raise ValueError(f"Unknown backup {filename!r} for user {username!r}")
             col = await self._ensure_open(state)
             state.last_used = time.time()
-            backup_path = os.path.join(self._backups_dir(username), filename)
             collection_path = self._collection_path(username)
+            max_restore_bytes = (
+                min(_MAX_RESTORE_MEMBER_BYTES, self.max_user_storage_bytes)
+                if self.max_user_storage_bytes > 0
+                else _MAX_RESTORE_MEMBER_BYTES
+            )
             with tempfile.TemporaryDirectory(dir=os.path.dirname(collection_path), prefix=".restore-") as staging:
                 staged_path = Path(staging) / "collection.anki2"
                 # Stage and check the target before the pre-restore snapshot.
                 # At the retention cap, that snapshot may prune the target.
-                await _collection_worker(_stage_restore, backup_path, staged_path)
+                await _collection_worker(_stage_restore, backup_path, staged_path, max_restore_bytes)
                 snapshot = await _collection_worker(self._backup_locked, col, username, "pre-restore")
                 # Detach the handle while holding both locks, then close it
                 # while still holding the user lock.
@@ -1605,7 +1714,11 @@ class CollectionRegistry:
                         await _collection_worker(old_col.close)
                     except Exception:
                         logger.warning("Failed to close collection for %r before restore", username, exc_info=True)
-                for sidecar in (f"{collection_path}-wal", f"{collection_path}-shm"):
+                for sidecar in (
+                    f"{collection_path}-wal",
+                    f"{collection_path}-shm",
+                    f"{collection_path}-journal",
+                ):
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(sidecar)
                 os.replace(staged_path, collection_path)

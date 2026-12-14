@@ -16,7 +16,9 @@
 
 services:
   anki-mcp:
-    image: ghcr.io/thies2005/anki-webmcp:latest
+    # Pin ANKI_WEBMCP_TAG to a versioned release tag (e.g. v1.2.3) in production:
+    # Anki collection schema upgrades are one-way and downgrades are unsupported.
+    image: ghcr.io/thies2005/anki-webmcp:${ANKI_WEBMCP_TAG:-latest}
     # build:
     #   context: ./docker/mcp-service
     #   dockerfile: Dockerfile
@@ -46,18 +48,29 @@ services:
       # (pulls remote state AND pushes pending local changes).
       - SYNC_BEFORE_TOOLS=${SYNC_BEFORE_TOOLS:-true}
       - SYNC_BEFORE_TOOLS_TTL_SECONDS=${SYNC_BEFORE_TOOLS_TTL_SECONDS:-1800}
+      - ANKI_SYNC_MISMATCH_POLICY=${ANKI_SYNC_MISMATCH_POLICY:-download}
+      - ANKI_FULL_DOWNLOAD_COOLDOWN_SECONDS=${ANKI_FULL_DOWNLOAD_COOLDOWN_SECONDS:-900}
+      - ANKI_FULL_DOWNLOAD_MAX_PER_24H=${ANKI_FULL_DOWNLOAD_MAX_PER_24H:-2}
       # MCP streamable-HTTP session table across ALL users: cap on concurrent
       # sessions (new ones get 503 past the cap) and how long an idle session
       # is kept before it is reaped.
       - MCP_MAX_SESSIONS=${MCP_MAX_SESSIONS:-64}
+      - MCP_MAX_SESSIONS_PER_USER=${MCP_MAX_SESSIONS_PER_USER:-16}
       - MCP_SESSION_IDLE_TIMEOUT=${MCP_SESSION_IDLE_TIMEOUT:-1800}
-      - MCP_MAX_BODY_BYTES=${MCP_MAX_BODY_BYTES:-8388608}
+      - MCP_MAX_BODY_BYTES=${MCP_MAX_BODY_BYTES:-25165824}
+      - MEDIA_MAX_BYTES=${MEDIA_MAX_BYTES:-16777216}
+      - MAX_USER_STORAGE_MB=${MAX_USER_STORAGE_MB:-2048}
+      - MAX_USER_MEDIA_FILES=${MAX_USER_MEDIA_FILES:-25000}
+      - HEALTH_MIN_FREE_MB=${HEALTH_MIN_FREE_MB:-100}
       # Comma-separated proxy IPs or CIDRs whose X-Forwarded-For may override
       # the socket peer for request.client.host (rate limiting). Narrowed from
       # broad RFC 1918 by default; set to your Coolify Traefik proxy IP/subnet
       # (e.g. from `docker network inspect coolify`) when proxy IP rate limits
       # are needed.
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
     cap_drop:
       - ALL
     security_opt:
@@ -67,7 +80,7 @@ services:
     volumes:
       - anki_mcp_data:/data
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 30s
       timeout: 5s
       start_period: 10s

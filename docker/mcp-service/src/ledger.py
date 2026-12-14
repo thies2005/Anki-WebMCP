@@ -26,9 +26,9 @@ the remaining add_notes failures occur before any note is persisted — a
 
 GROWTH LIMIT:
 The ledger keeps at most MAX_ENTRIES (default 1000) most-recent keys,
-evicting the oldest first, and rejects keys longer than MAX_KEY_LEN
-characters, so the file cannot grow without bound in either entry count or
-per-entry bytes.
+evicting the oldest first, rejects keys longer than MAX_KEY_LEN characters,
+and bounds each serialized entry to MAX_ENTRY_BYTES (64 KiB), so the file
+cannot grow without bound in either entry count or per-entry bytes.
 Single-instance assumption: the lock is process-internal; run exactly
 one mcp-service replica per ledger file.
 """
@@ -54,9 +54,45 @@ MAX_ENTRIES = 1000
 # invariant documented above.
 MAX_KEY_LEN = 256
 
+# Per-entry serialized UTF-8 byte cap (64 KiB) so a single oversized response
+# or error string cannot bloat ledger.json on the shared /data volume.
+MAX_ENTRY_BYTES = 64 * 1024
+
 # Keys are logged %r (repr escapes newlines/control chars) and truncated so a
 # client-controlled key can never split or bloat a log record (CWE-117).
 _LOG_KEY_LEN = 64
+
+
+def _serialized_entry_bytes(key: str, entry: Dict[str, Any]) -> int:
+    """Return the compact UTF-8 JSON byte length for a single ledger entry."""
+    return len(json.dumps({key: entry}, separators=(",", ":")).encode("utf-8"))
+
+
+def _truncate_error_for_cap(key: str, entry: Dict[str, Any], max_bytes: int = MAX_ENTRY_BYTES) -> None:
+    """Truncate ``entry['error']`` in place if the serialized entry exceeds ``max_bytes``."""
+    if _serialized_entry_bytes(key, entry) <= max_bytes:
+        return
+    base_entry = dict(entry)
+    base_entry["error"] = ""
+    overhead = _serialized_entry_bytes(key, base_entry) + 16
+    budget = max(0, max_bytes - overhead)
+    raw = str(entry.get("error", ""))
+    if budget <= 3:
+        entry["error"] = raw[:budget]
+        return
+    # Trim by character length until the JSON-encoded entry fits within max_bytes.
+    lo, hi = 0, len(raw)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = raw[:mid] + "..."
+        entry["error"] = candidate
+        if _serialized_entry_bytes(key, entry) <= max_bytes:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    entry["error"] = best
 
 
 def hash_idempotency_payload(operation: str, payload: Any) -> str:
@@ -88,7 +124,7 @@ class IdempotencyLedger:
 
     GROWTH LIMIT and the single-instance assumption: see the module docstring
     (at most MAX_ENTRIES most-recent keys, keys bounded at MAX_KEY_LEN
-    characters; process-internal lock).
+    characters, entries bounded at MAX_ENTRY_BYTES bytes; process-internal lock).
     """
 
     def __init__(self, file_path: str, max_entries: int = MAX_ENTRIES):
@@ -98,12 +134,16 @@ class IdempotencyLedger:
         self._entries: Dict[str, Dict[str, Any]] = {}
         self._load()
 
-    def _evict_oldest_locked(self) -> None:
+    def _evict_oldest_locked(self, entries: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
         """Bound ledger growth: drop the oldest entries beyond max_entries."""
-        while len(self._entries) > self.max_entries:
-            oldest_key = next(iter(self._entries))
-            del self._entries[oldest_key]
-            logger.debug("Evicted idempotency entry '%s' (ledger cap reached)", oldest_key)
+        target = self._entries if entries is None else entries
+        while len(target) > self.max_entries:
+            oldest_key = next(iter(target))
+            del target[oldest_key]
+            logger.debug(
+                "Evicted idempotency entry %r (ledger cap reached)",
+                oldest_key[:_LOG_KEY_LEN],
+            )
 
     def _load(self) -> None:
         """Load ledger entries from disk if file exists."""
@@ -119,7 +159,7 @@ class IdempotencyLedger:
             except Exception as e:
                 logger.error("Failed to read idempotency ledger from %s: %s", self.file_path, e)
 
-    def _save_atomic(self) -> None:
+    def _save_atomic(self, snapshot: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
         """Persist entries to disk using an atomic rename to prevent corruption on crash.
 
         Called via ``asyncio.to_thread`` from ``record_success``/``record_failure``,
@@ -127,6 +167,7 @@ class IdempotencyLedger:
         ledger's asyncio lock stays held — writes remain serialized and the
         event loop is never blocked by disk I/O.
         """
+        to_save = self._entries if snapshot is None else snapshot
         dir_name = os.path.dirname(self.file_path)
         if dir_name:
             os.makedirs(dir_name, mode=0o700, exist_ok=True)
@@ -136,7 +177,7 @@ class IdempotencyLedger:
         temp_fd, temp_path = tempfile.mkstemp(dir=dir_name if dir_name else ".", prefix="ledger_", suffix=".tmp")
         try:
             with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
-                json.dump(self._entries, f, indent=2)
+                json.dump(to_save, f, separators=(",", ":"))
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(temp_path, 0o600)
@@ -168,9 +209,9 @@ class IdempotencyLedger:
     ) -> None:
         """Record successful operation in ledger.
 
-        Raises ValueError for keys longer than MAX_KEY_LEN: the per-entry
-        application-layer byte bound keeping the ledger file growth-limited
-        (the input model enforces the same limit upstream).
+        Raises ValueError for keys longer than MAX_KEY_LEN or serialized
+        entries exceeding MAX_ENTRY_BYTES: the per-entry application-layer byte
+        bounds keeping the ledger file growth-limited.
         """
         if not key:
             return
@@ -186,13 +227,18 @@ class IdempotencyLedger:
                 entry["operation"] = operation
             if request_hash is not None:
                 entry["request_hash"] = request_hash
-            self._entries[key] = entry
-            self._evict_oldest_locked()
+            if _serialized_entry_bytes(key, entry) > MAX_ENTRY_BYTES:
+                raise ValueError(
+                    f"Idempotency entry exceeds maximum serialized size of {MAX_ENTRY_BYTES} bytes"
+                )
+            snapshot = dict(self._entries)
+            snapshot[key] = entry
+            self._evict_oldest_locked(snapshot)
             # Atomic rewrite (mkstemp -> fsync -> os.replace) on a worker
-            # thread so disk I/O never blocks the event loop; the ledger
-            # asyncio lock is held across the call, so writers stay
-            # serialized and saves cannot interleave.
-            await asyncio.to_thread(self._save_atomic)
+            # thread so disk I/O never blocks the event loop; commit to
+            # self._entries only after the disk write succeeds.
+            await asyncio.to_thread(self._save_atomic, snapshot)
+            self._entries = snapshot
             logger.info("Recorded idempotency key %r with committed status", key[:_LOG_KEY_LEN])
 
     async def record_failure(
@@ -218,11 +264,14 @@ class IdempotencyLedger:
                 entry["operation"] = operation
             if request_hash is not None:
                 entry["request_hash"] = request_hash
-            self._entries[key] = entry
-            self._evict_oldest_locked()
-            # Same worker-thread rewrite discipline as record_success (the
-            # ledger asyncio lock is held across the call).
-            await asyncio.to_thread(self._save_atomic)
+            _truncate_error_for_cap(key, entry, MAX_ENTRY_BYTES)
+            snapshot = dict(self._entries)
+            snapshot[key] = entry
+            self._evict_oldest_locked(snapshot)
+            # Same worker-thread rewrite discipline as record_success; commit
+            # to self._entries only after the disk write succeeds.
+            await asyncio.to_thread(self._save_atomic, snapshot)
+            self._entries = snapshot
             logger.info("Recorded idempotency key %r with failed status", key[:_LOG_KEY_LEN])
 
     async def clear(self) -> None:
@@ -237,6 +286,7 @@ class IdempotencyLedger:
         is held across the save).
         """
         async with self._lock:
-            self._entries.clear()
-            await asyncio.to_thread(self._save_atomic)
+            snapshot: Dict[str, Dict[str, Any]] = {}
+            await asyncio.to_thread(self._save_atomic, snapshot)
+            self._entries = snapshot
             logger.info("Cleared idempotency ledger %s", self.file_path)

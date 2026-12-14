@@ -1,15 +1,15 @@
 name: CI
 
-# Tests run on every push and pull request. The multi-arch image is built on
-# every run; it is pushed to GHCR only from main or semver tag (v*) pushes,
-# never from pull requests or non-release feature branches.
+# Tests and a single-arch image build + /health smoke test run on every push
+# and pull request. Multi-arch images are pushed to GHCR only from main or
+# semver tag (v*) pushes, never from pull requests or non-release branches.
 on:
   push:
   pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -31,19 +31,69 @@ jobs:
         with:
           python-version: '3.15'
           cache: pip
-          cache-dependency-path: docker/mcp-service/requirements.txt
+          cache-dependency-path: docker/mcp-service/requirements.lock
 
       - name: Install dependencies
+        # Runtime deps are hash-verified against requirements.lock.
         # httpx is test-only (ASGITransport); the mcp SDK depends on httpx2, not httpx,
-        # so it is deliberately not in requirements.txt (the runtime image never imports it).
-        run: pip install -r docker/mcp-service/requirements.txt pytest pytest-asyncio httpx
+        # so it is deliberately not in requirements.lock (the runtime image never imports it).
+        run: |
+          pip install --require-hashes -r docker/mcp-service/requirements.lock
+          pip install pytest pytest-asyncio httpx
 
       - name: Run test suite
         run: python -m pytest tests/ -q
 
-  images:
-    name: Multi-arch image (amd64/arm64)
-    needs: tests
+  build-check:
+    name: Build & smoke-test image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build single-arch image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: docker/mcp-service
+          push: false
+          load: true
+          tags: anki-webmcp:ci-smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test /health with Python healthcheck
+        run: |
+          set -euo pipefail
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs anki-mcp-smoke || true
+            fi
+            docker rm -fv anki-mcp-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name anki-mcp-smoke \
+            --read-only \
+            --tmpfs /tmp:noexec,nosuid,size=64m \
+            anki-webmcp:ci-smoke
+          for i in $(seq 1 20); do
+            if docker exec anki-mcp-smoke python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"; then
+              echo "Healthcheck passed on attempt $i"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Healthcheck did not pass within 20s" >&2
+          exit 1
+
+  publish:
+    name: Publish multi-arch image (amd64/arm64)
+    needs: [tests, build-check]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -58,7 +108,6 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -81,7 +130,7 @@ jobs:
         with:
           context: docker/mcp-service
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

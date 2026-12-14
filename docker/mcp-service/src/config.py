@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import List, Tuple
 
 PLACEHOLDER_PREFIX = "replace-with"
+MIN_SECRET_LENGTH = 8
 
 # Deployment-owned secret material, persisted inside the data volume so
 # zero-touch deployments (no SESSION_SECRET in the environment) still get a
@@ -34,8 +35,15 @@ def _env_int_min(name: str, default: int, minimum: int) -> int:
     return value
 
 
+def _env_int_range(name: str, default: int, minimum: int, maximum: int) -> int:
+    value = _env_int(name, default)
+    if value < minimum or value > maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}, got: {value}")
+    return value
+
+
 def _env_bool(name: str, default: bool) -> bool:
-    return os.getenv(name, str(default)).lower() in ("true", "1", "yes")
+    return os.getenv(name, str(default)).strip().lower() in ("true", "1", "yes")
 
 
 def _env_choice(name: str, default: str, choices: Tuple[str, ...]) -> str:
@@ -52,7 +60,7 @@ def _is_placeholder(value: str) -> bool:
 @dataclass(frozen=True)
 class Settings:
     mcp_host: str = field(default_factory=lambda: _env_str("MCP_HOST", "0.0.0.0"))
-    mcp_port: int = field(default_factory=lambda: _env_int("MCP_PORT", 8000))
+    mcp_port: int = field(default_factory=lambda: _env_int_range("MCP_PORT", 8000, 1, 65535))
     mcp_path: str = field(default_factory=lambda: _env_str("MCP_PATH", "/mcp"))
     maintenance_mode: bool = field(default_factory=lambda: _env_bool("MAINTENANCE_MODE", False))
     log_level: str = field(default_factory=lambda: _env_str("LOG_LEVEL", "INFO").upper())
@@ -117,17 +125,24 @@ class Settings:
     anki_full_download_max_per_24h: int = field(
         default_factory=lambda: _env_int_min("ANKI_FULL_DOWNLOAD_MAX_PER_24H", 2, 0)
     )
-    # Comma-separated list of proxy IPs whose X-Forwarded-For header uvicorn
-    # may trust when deriving request.client.host (PROXY_HEADERS must name
-    # the header; uvicorn's default set includes x-forwarded-for). Behind the
-    # recommended cloudflared/Traefik exposure the socket peer is the proxy
-    # container, which would otherwise merge every caller into one login
-    # rate-limit bucket. Set to the proxy/tunnel network, or "*" when the
-    # service is ONLY reachable through the proxy (never "*" on a LAN-exposed
-    # port — a spoofed header would then rotate the rate-limit identity).
+    # Comma-separated proxy IPs or CIDRs whose X-Forwarded-For header is trusted
+    # when deriving the client IP (rate limiting). Default trusts only loopback.
+    # Behind cloudflared/Traefik, set this strictly to your dedicated proxy IP or
+    # internal bridge subnet — never "*" or broad RFC 1918 ranges on shared hosts
+    # (a spoofed header lets co-located peers rotate rate-limit identities).
     forwarded_allow_ips: str = field(default_factory=lambda: _env_str("FORWARDED_ALLOW_IPS", "127.0.0.1"))
 
     def __post_init__(self):
+        if (
+            not isinstance(self.mcp_port, int)
+            or isinstance(self.mcp_port, bool)
+            or not (1 <= self.mcp_port <= 65535)
+        ):
+            raise ValueError(f"MCP_PORT must be between 1 and 65535, got: {self.mcp_port!r}")
+        stripped_mcp = (self.mcp_path or "").strip().strip("/")
+        normalized_mcp = f"/{stripped_mcp}" if stripped_mcp else "/"
+        if normalized_mcp != self.mcp_path:
+            object.__setattr__(self, "mcp_path", normalized_mcp)
         # Derive users_file from data_dir instead of double-reading the
         # environment; an explicit USERS_FILE always wins.
         if not self.users_file:
@@ -152,6 +167,23 @@ def validate_deployment_config(settings: Settings) -> List[str]:
             "SESSION_SECRET is still the .env.example placeholder. "
             "Generate a real secret with: openssl rand -hex 24"
         )
+    elif len(settings.session_secret) < MIN_SECRET_LENGTH:
+        problems.append(
+            f"SESSION_SECRET is too short (minimum {MIN_SECRET_LENGTH} characters). "
+            "Generate a strong secret with: openssl rand -hex 24"
+        )
+
+    if settings.data_encryption_key:
+        if _is_placeholder(settings.data_encryption_key):
+            problems.append(
+                "DATA_ENCRYPTION_KEY is still a placeholder value. "
+                "Generate a real secret with: openssl rand -hex 24"
+            )
+        elif len(settings.data_encryption_key) < MIN_SECRET_LENGTH:
+            problems.append(
+                f"DATA_ENCRYPTION_KEY is too short (minimum {MIN_SECRET_LENGTH} characters). "
+                "Generate a strong secret with: openssl rand -hex 24"
+            )
     return problems
 
 

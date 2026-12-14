@@ -271,6 +271,11 @@ class User:
     disabled_tool_patterns: List[str] = field(default_factory=list)
 
 
+def _copy_user(user: User) -> User:
+    """Return a copy of ``user`` with an independent ``disabled_tool_patterns`` list."""
+    return replace(user, disabled_tool_patterns=list(user.disabled_tool_patterns))
+
+
 class UserStore:
     """Thread-safe JSON-backed account store with atomic persistence.
 
@@ -396,6 +401,26 @@ class UserStore:
 
     def _save_atomic(self) -> None:
         """Persist accounts atomically (mkstemp in the same dir + os.replace)."""
+        serialized: Dict[str, Dict] = {}
+        for user in self._users.values():
+            rec = asdict(user)
+            if rec.get("token_plaintext"):
+                rec["token_plaintext"] = encrypt_secret_field(
+                    self._encryption_secret,
+                    rec["token_plaintext"],
+                    aad=f"{user.username}:token_plaintext",
+                    require_secret=self._require_encryption,
+                )
+            if rec.get("ankiweb_password"):
+                rec["ankiweb_password"] = encrypt_secret_field(
+                    self._encryption_secret,
+                    rec["ankiweb_password"],
+                    aad=f"{user.username}:ankiweb_password",
+                    require_secret=self._require_encryption,
+                )
+            serialized[user.username] = rec
+        payload_text = json.dumps(serialized, indent=2)
+
         dir_name = os.path.dirname(self.file_path)
         if dir_name:
             os.makedirs(dir_name, mode=0o700, exist_ok=True)
@@ -404,26 +429,8 @@ class UserStore:
             dir=dir_name if dir_name else ".", prefix="users_", suffix=".tmp"
         )
         try:
-            serialized: Dict[str, Dict] = {}
-            for user in self._users.values():
-                rec = asdict(user)
-                if rec.get("token_plaintext"):
-                    rec["token_plaintext"] = encrypt_secret_field(
-                        self._encryption_secret,
-                        rec["token_plaintext"],
-                        aad=f"{user.username}:token_plaintext",
-                        require_secret=self._require_encryption,
-                    )
-                if rec.get("ankiweb_password"):
-                    rec["ankiweb_password"] = encrypt_secret_field(
-                        self._encryption_secret,
-                        rec["ankiweb_password"],
-                        aad=f"{user.username}:ankiweb_password",
-                        require_secret=self._require_encryption,
-                    )
-                serialized[user.username] = rec
             with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
-                json.dump(serialized, f, indent=2)
+                f.write(payload_text)
                 f.flush()
                 os.fsync(f.fileno())
             # mkstemp already creates the file 0o600; re-assert in case of umask oddities.
@@ -445,7 +452,7 @@ class UserStore:
         copies carry ``token_plaintext`` if present, so callers must treat them
         as secret-bearing."""
         with self._lock:
-            return [replace(user) for user in self._users.values()]
+            return [_copy_user(user) for user in self._users.values()]
 
     def get(self, username: str) -> Optional[User]:
         """One account record as a copy, or None when the username is unknown.
@@ -455,7 +462,7 @@ class UserStore:
         """
         with self._lock:
             user = self._users.get(username)
-            return replace(user) if user is not None else None
+            return _copy_user(user) if user is not None else None
 
     def get_user(self, username: str) -> Optional[User]:
         """One account record as a copy, or None (additive alias of :meth:`get`).
@@ -506,7 +513,7 @@ class UserStore:
                 except TypeError:
                     matched = False
                 if matched:
-                    match = replace(user)
+                    match = _copy_user(user)
         return match
 
     # -- mutations -----------------------------------------------------------
@@ -548,9 +555,14 @@ class UserStore:
                 tokens_invalid_before=now,
             )
             self._users[username] = user
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users.pop(username, None)
+                raise
+            result_user = _copy_user(user)
         logger.info("Created %s account %r", role, username)
-        return user, raw_token
+        return result_user, raw_token
 
     def regenerate_token(self, username: str) -> str:
         """Issue a new raw MCP token for the account, invalidating the old one.
@@ -564,10 +576,15 @@ class UserStore:
         raw_token = secrets.token_urlsafe(TOKEN_BYTES)
         with self._lock:
             user = self._get_locked(username)
+            previous = _copy_user(user)
             user.token_hash = hash_token(raw_token)
             user.token_plaintext = _encode_token(raw_token)
             user.tokens_invalid_before = time.time()
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = previous
+                raise
         logger.info("Regenerated MCP token for %r (older OAuth grants invalidated)", username)
         return raw_token
 
@@ -594,12 +611,17 @@ class UserStore:
     def set_password(self, username: str, new_password: str) -> None:
         with self._lock:
             user = self._get_locked(username)
+            previous = _copy_user(user)
             user.password_hash = hash_password(new_password)
             # Revoke BOTH web sessions and OAuth tokens/grants on password change.
             now = time.time()
             user.sessions_invalid_before = now
             user.tokens_invalid_before = now
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = previous
+                raise
             if user.role == "admin":
                 self._cleanup_bootstrap_credentials("password change")
         logger.info("Updated password for %r (older web sessions and OAuth tokens invalidated)", username)
@@ -616,25 +638,40 @@ class UserStore:
         """
         with self._lock:
             user = self._get_locked(username)
+            previous = _copy_user(user)
             user.sessions_invalid_before = time.time()
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = previous
+                raise
         logger.info("Bumped session-revocation epoch for %r (older web sessions invalidated)", username)
 
     def set_ankiweb_credentials(self, username: str, email: str, password: str) -> None:
         with self._lock:
             user = self._get_locked(username)
+            previous = _copy_user(user)
             user.ankiweb_email = email
             user.ankiweb_password = password
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = previous
+                raise
         logger.info("Updated stored AnkiWeb credentials for %r", username)
 
     def clear_ankiweb_credentials(self, username: str) -> None:
         """Remove stored AnkiWeb email and password for ``username``."""
         with self._lock:
             user = self._get_locked(username)
+            previous = _copy_user(user)
             user.ankiweb_email = ""
             user.ankiweb_password = ""
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = previous
+                raise
         logger.info("Disconnected AnkiWeb credentials for %r", username)
 
     def set_disabled_tool_patterns(self, username: str, patterns: List[str]) -> List[str]:
@@ -647,8 +684,13 @@ class UserStore:
         validated = validate_patterns(patterns)
         with self._lock:
             user = self._get_locked(username)
+            previous = _copy_user(user)
             user.disabled_tool_patterns = validated
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = previous
+                raise
         logger.info("Updated disabled-tool rules for %r: %d pattern(s)", username, len(validated))
         return list(validated)
 
@@ -675,8 +717,13 @@ class UserStore:
                     f"Cannot demote {username!r}: it is the last admin account. "
                     "Promote another account to admin first."
                 )
+            previous = _copy_user(user)
             user.role = role
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = previous
+                raise
             if was_admin and role != "admin":
                 self._cleanup_bootstrap_credentials("admin demotion")
         logger.info("Set role of %r to %r", username, role)
@@ -699,7 +746,11 @@ class UserStore:
                     f"Cannot delete {username!r}: it is the last admin account."
                 )
             del self._users[username]
-            self._save_atomic()
+            try:
+                self._save_atomic()
+            except Exception:
+                self._users[username] = user
+                raise
             if was_admin:
                 self._cleanup_bootstrap_credentials("admin deletion")
         logger.info("Deleted account %r (per-user data directories are untouched)", username)

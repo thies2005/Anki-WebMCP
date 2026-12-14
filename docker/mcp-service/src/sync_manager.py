@@ -85,7 +85,6 @@ class SyncManager:
         # on failure): a failed attempt must also throttle, or every tool call
         # would pay a full network timeout while AnkiWeb is down.
         self._pretool_guard = asyncio.Lock()
-        self._pretool_locks: Dict[str, asyncio.Lock] = {}
         self._last_pretool_sync: Dict[str, float] = {}
         self._pretool_generations: Dict[str, int] = {}
 
@@ -176,13 +175,10 @@ class SyncManager:
         """
         if not self.settings.sync_before_tools or self._maintenance_mode:
             return
-        async with self._pretool_guard:
-            user_lock = self._pretool_locks.get(username)
-            if user_lock is None:
-                user_lock = asyncio.Lock()
-                self._pretool_locks[username] = user_lock
-
-        async with user_lock:
+        # Share the per-user mutation lock with sync_now, execute_mutation,
+        # and restore_backup so pre-tool sync cannot race with them or occupy
+        # a second _sync_semaphore slot for the same user (FUNC-08).
+        async with await self._user_mutation_lock(username):
             if not self.settings.sync_before_tools or self._maintenance_mode:
                 return
             user = self.store.get_user(username)
@@ -206,13 +202,13 @@ class SyncManager:
                     logger.debug("Pre-tool sync for %r ok", username)
                 else:
                     logger.warning(
-                        "Pre-tool sync for %r failed (tool proceeds on local data): %s",
+                        "Pre-tool sync for %r failed (tool proceeds on local data): %r",
                         username,
                         redact_string(str(result.get("error", ""))),
                     )
             except Exception as exc:
                 logger.error(
-                    "Pre-tool sync for %r raised (tool proceeds on local data): %s",
+                    "Pre-tool sync for %r raised (tool proceeds on local data): %r",
                     username,
                     redact_string(str(exc)),
                 )
@@ -359,6 +355,8 @@ class SyncManager:
             acquire_timeout=EXPLICIT_SYNC_ACQUIRE_TIMEOUT_SECONDS,
         )
 
+        if result.get("warnings"):
+            warnings.extend(result["warnings"])
         if result.get("success"):
             data = {"output": result.get("output", "")}
             if idempotency_key:
@@ -395,7 +393,7 @@ class SyncManager:
         if result.get("outcome_unknown"):
             # Network-layer failure mid-transfer: NO ledger record, and the
             # client must learn the outcome is unknowable.
-            logger.error("Synchronization outcome UNKNOWN for %r: %s", username, err_msg)
+            logger.error("Synchronization outcome UNKNOWN for %r: %r", username, err_msg)
             warnings.append(
                 "The synchronization transfer may or may not have been applied; the outcome is "
                 "UNKNOWN. The idempotency key was NOT recorded. Verify the AnkiWeb state before "
@@ -417,12 +415,12 @@ class SyncManager:
                 )
                 warnings.append(_LEDGER_WRITE_WARNING)
         else:
-            logger.error("Synchronization failed for %r: %s", username, err_msg)
+            logger.error("Synchronization failed for %r: %r", username, err_msg)
         response: Dict[str, Any] = {
             "success": False,
             "error": err_msg,
             "error_type": result.get("error_type", "SyncError"),
-            "sync_status": SyncStatus(pre_sync="ok", post_sync="failed", post_sync_error=err_msg).model_dump(),
+            "sync_status": SyncStatus(pre_sync="skipped", post_sync="failed", post_sync_error=err_msg).model_dump(),
             "message": f"Synchronization error: {err_msg}",
             "warnings": warnings,
         }
@@ -470,7 +468,6 @@ class SyncManager:
         """
         async with self._pretool_guard:
             self._last_pretool_sync.pop(username, None)
-            self._pretool_locks.pop(username, None)
             self._pretool_generations[username] = self._pretool_generations.get(username, 0) + 1
         async with self._locks_guard:
             self._mutation_locks.pop(username, None)

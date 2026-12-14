@@ -11,6 +11,8 @@ snapshot raises, the mutation fails and nothing is renamed or deleted.
 import logging
 from typing import Any, Dict, List
 
+from anki.errors import AnkiError
+
 from ..errors import CollectionToolError
 from ..models import DECK_CONFIG_UPDATE_KEYS, MutationResponse, SyncStatus, UpdateDeckConfigInput
 from ..sync_manager import SyncManager
@@ -91,13 +93,24 @@ async def rename_deck(
 
     def _rename(col) -> Dict[str, Any]:
         _require_deck(col, deck_id)
-        if deck_id == 1 and "::" in new_name:
+        cleaned = (new_name or "").strip()
+        if not cleaned or any(not seg.strip() for seg in cleaned.split("::")):
+            raise CollectionToolError(f"Invalid deck name {new_name!r}: deck name segments must not be empty.")
+        if deck_id == 1 and "::" in cleaned:
             raise CollectionToolError("Default deck cannot be moved under a parent deck.")
+        existing_id = col.decks.id_for_name(cleaned)
+        if existing_id is not None and int(existing_id) != deck_id:
+            raise CollectionToolError(
+                f"Cannot rename deck {deck_id} to {cleaned!r}: a deck with that name already exists."
+            )
         old_name = col.decks.name(deck_id)
         # Fail-closed snapshot FIRST: if it raises, the rename never runs.
         registry.snapshot_locked(col, username, "pre-rename-deck")
-        col.decks.rename(deck_id, new_name)
-        return {"deck_id": deck_id, "old_name": old_name, "new_name": new_name}
+        try:
+            col.decks.rename(deck_id, cleaned)
+        except AnkiError as exc:
+            raise CollectionToolError(f"Cannot rename deck {deck_id} to {cleaned!r}: {exc}") from exc
+        return {"deck_id": deck_id, "old_name": old_name, "new_name": cleaned}
 
     async def _mutation() -> Dict[str, Any]:
         return await registry.run(username, _rename)
@@ -141,17 +154,28 @@ async def delete_deck(
     def _delete(col) -> Dict[str, Any]:
         _require_deck(col, deck_id)
         deck_name = col.decks.name(deck_id)
+        deck_dict = col.decks.get(deck_id, default=False)
+        is_filtered = bool(deck_dict and deck_dict.get("dyn"))
         # child_ids walks the whole subtree (probed: 'A' with A::B::C yields both).
         deck_ids = [deck_id, *col.decks.child_ids(deck_name)]
         if 1 in deck_ids:
             raise CollectionToolError("Default deck cannot be deleted.")
         cards_removed = 0
-        for start in range(0, len(deck_ids), _QUERY_CHUNK):
-            chunk = deck_ids[start : start + _QUERY_CHUNK]
-            placeholders = ", ".join("?" for _ in chunk)
-            cards_removed += int(
-                col.db.scalar(f"SELECT COUNT() FROM cards WHERE did IN ({placeholders})", *chunk) or 0
-            )
+        if not is_filtered:
+            # Deleting a filtered (dynamic) deck returns cards to their home decks (0 removed).
+            # For normal decks, count cards currently in the deck subtree OR temporarily in a
+            # filtered deck whose original deck (odid) is in this subtree.
+            for start in range(0, len(deck_ids), _QUERY_CHUNK):
+                chunk = deck_ids[start : start + _QUERY_CHUNK]
+                placeholders = ", ".join("?" for _ in chunk)
+                cards_removed += int(
+                    col.db.scalar(
+                        f"SELECT COUNT() FROM cards WHERE did IN ({placeholders}) OR odid IN ({placeholders})",
+                        *chunk,
+                        *chunk,
+                    )
+                    or 0
+                )
         # Fail-closed snapshot FIRST: if it raises, nothing is deleted.
         registry.snapshot_locked(col, username, "pre-delete-deck")
         col.decks.remove([deck_id])
